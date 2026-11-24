@@ -103,10 +103,14 @@ internal object ComposeDom {
         val clickable = cfg.contains(SemanticsActions.OnClick)
         val editable = cfg.getOrNull(SemanticsProperties.EditableText)
 
+        val password = cfg.contains(SemanticsProperties.Password)
         if (masked(cfg, ctx.options, editable != null)) {
-            n.k = "mask"
-            if (clickable || editable != null) n.role = ComposeSupport.role(sn)
-            return n
+            if (ctx.options.dataMode != ReplayIQOptions.DataMode.RAW || (password && editable == null)) {
+                n.k = "mask"
+                if (clickable || editable != null) n.role = ComposeSupport.role(sn)
+                return n
+            }
+            n.masked = true // raw data mode: sent with its content; the server masks its copy
         }
         val style = ctx.cache.styles.getOrPut(sn.id) { DomNode(0, "view").also { modifierStyle(sn, it, ctx) } }
         n.bg = style.bg; n.radii = style.radii; n.bw = style.bw; n.bc = style.bc; n.shadow = style.shadow; n.shadowColor = style.shadowColor
@@ -114,13 +118,13 @@ internal object ComposeDom {
 
         if (editable != null) {
             n.k = "input"
-            val password = cfg.contains(SemanticsProperties.Password)
             val ph = firstText(sn, editable.text)
-            // Passwords send only that they have content. The text style comes from the field's
-            // layout; its inset inside the decoration box isn't exposed through semantics, so no
-            // `pad` (the replay uses a default inset).
+            val raw = ctx.options.dataMode == ReplayIQOptions.DataMode.RAW
+            // The text style comes from the field's layout; its inset inside the decoration box isn't
+            // exposed through semantics, so no `pad` (the replay uses a default inset).
             n.input = DomNode.InputInfo(if (password) "password" else "text", ph?.let { ViewInspector.clean(it) },
                 if (password) 0 else editable.text.length, cfg.getOrNull(SemanticsProperties.Focused) == true,
+                if (raw && !password) editable.text else null,
                 style = if (hasTextLayout(cfg)) textInfo(cfg, "", ctx) else null,
                 filled = password && editable.text.isNotEmpty())
             n.role = "input"

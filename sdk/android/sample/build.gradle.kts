@@ -19,6 +19,8 @@ android {
         buildConfigField("String", "REPLAYIQ_KEY", "\"${project.findProperty("replayiqKey") ?: "verify"}\"")
         // AUTO (default), NATIVE_DOM or SCREENSHOT: -PreplayiqMode=SCREENSHOT
         buildConfigField("String", "REPLAYIQ_MODE", "\"${project.findProperty("replayiqMode") ?: "AUTO"}\"")
+        // MASKED (default) or RAW: -PreplayiqDataMode=RAW
+        buildConfigField("String", "REPLAYIQ_DATA_MODE", "\"${project.findProperty("replayiqDataMode") ?: "MASKED"}\"")
     }
 
     buildTypes {

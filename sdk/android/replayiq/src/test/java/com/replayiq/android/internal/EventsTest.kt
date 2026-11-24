@@ -29,13 +29,15 @@ class EventsTest {
     @Test fun consoleLevelsAreNormalised() {
         assertEquals("warn", Events.console(0, "WARNING", "m", null).getString("level"))
         assertEquals("error", Events.console(0, "error", "m", null).getString("level"))
-        assertEquals("log", Events.console(0, "info", "m", null).getString("level"))
+        assertEquals("info", Events.console(0, "info", "m", null).getString("level"))
+        assertEquals("debug", Events.console(0, "trace", "m", null).getString("level"))
+        assertEquals("log", Events.console(0, "whatever", "m", null).getString("level"))
     }
 
-    @Test fun networkUrlsLoseTheirQueryByDefault() {
+    @Test fun networkUrlsCanDropTheirQuery() {
         assertEquals("https://api.x.com/pay", Events.sanitizeUrl("https://api.x.com/pay?token=abc#f", keepQuery = false))
         assertEquals("https://api.x.com/pay?a=1", Events.sanitizeUrl("https://api.x.com/pay?a=1", keepQuery = true))
-        val n = Events.network(0, "post", "https://a/b", 0, 12, "timeout")
+        val n = Events.network(0, NetworkRecord("post", "https://a/b", 0, 12, "timeout"), Redactor.DEFAULT, true, 65536, true)
         assertEquals("POST", n.getString("method")); assertEquals(0, n.getInt("status")); assertEquals("timeout", n.getString("error"))
     }
 }

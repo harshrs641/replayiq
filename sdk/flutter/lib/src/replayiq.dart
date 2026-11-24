@@ -19,6 +19,8 @@ import 'capture/screen_recorder.dart';
 import 'nativedom/assets.dart';
 import 'nativedom/dom_recorder.dart';
 import 'nativedom/walker.dart';
+import 'options.dart';
+import 'privacy/redact.dart';
 import 'session/recorder.dart';
 import 'session/state_store.dart';
 import 'transport/outbox.dart';
@@ -74,11 +76,15 @@ abstract final class ReplayIQ {
   /// - [key]: the project's ingest key (for now, the project id).
   /// - [endpoint]: the ingest host, e.g. `https://ingest.replayiq.example`.
   /// - [sampleRate]: share of sessions recorded, 0-1, decided per session.
-  /// - [captureAllHttp]: record every dart:io HTTP request (package:http,
-  ///   Dio, `Image.network`) via [HttpOverrides].
+  /// - [dataMode]: [DataMode.masked] (default) or [DataMode.raw]; governs
+  ///   replay, console and network alike (Recording API v1.2 §4).
+  /// - [capture]: which streams are recorded (replay, console, network,
+  ///   network bodies); all on by default.
+  /// - [network]: body size limit, ignored URLs, extra headers and body
+  ///   keys to redact.
   /// - [captureErrors]: record Flutter and uncaught errors.
-  /// - [captureConsole]: record `debugPrint` output.
-  /// - [recordScreen]: send screenshots and touches. Off sends only events.
+  /// - [captureAllHttp], [captureConsole], [recordScreen]: older switches,
+  ///   combined with [capture] (either one off turns the stream off).
   /// - [maskAllText] / [maskAllImages]: paint over all text / images, not
   ///   only text fields and [ReplayIQMask]s.
   /// - [screenshotScale]: image pixels per logical point (1 = 1x).
@@ -102,6 +108,9 @@ abstract final class ReplayIQ {
     int jpegQuality = 60,
     Duration flushInterval = const Duration(seconds: 5),
     RecordingMode recordingMode = RecordingMode.auto,
+    DataMode dataMode = DataMode.masked,
+    CaptureOptions capture = const CaptureOptions(),
+    NetworkOptions network = const NetworkOptions(),
     bool debug = false,
     @visibleForTesting Directory? storageDirectory,
     @visibleForTesting http.Client? httpClient,
@@ -168,7 +177,16 @@ abstract final class ReplayIQ {
         screenSize: _screenSize,
         currentRoute: () => _navigator.currentPath,
         metadataExtras: _metadataExtras,
+        dataMode: dataMode.name,
       );
+      final raw = dataMode == DataMode.raw;
+      final redactor = Redactor(
+        redactHeaders: network.redactHeaders,
+        maskBodyKeys: network.maskBodyKeys,
+      );
+      _console
+        ..redactor = redactor
+        ..captureAuto = capture.console && captureConsole;
       final sdk = _Sdk(
         recorder: recorder,
         uploader: uploader,
@@ -176,9 +194,13 @@ abstract final class ReplayIQ {
         base: base,
         maskAllText: maskAllText,
         maskAllImages: maskAllImages,
-        recordScreen: recordScreen,
+        recordScreen: recordScreen && capture.replay,
         mode: recordingMode,
         ledger: ledger,
+        raw: raw,
+        redactor: redactor,
+        networkOptions: network,
+        networkBodies: capture.networkBodies,
         capturer: ScreenCapturer(
           detector: MaskDetector(
             maskAllText: maskAllText,
@@ -186,13 +208,14 @@ abstract final class ReplayIQ {
           ),
           scale: screenshotScale.clamp(0.25, 3.0),
           quality: jpegQuality.clamp(1, 100),
+          raw: raw,
         ),
       );
       _sdk = sdk;
       sdk.install(
-        captureAllHttp: captureAllHttp,
+        captureAllHttp: captureAllHttp && capture.network,
         captureErrors: captureErrors,
-        captureConsole: captureConsole,
+        captureConsole: captureConsole && capture.console,
       );
       await recorder.start();
       if (processStart != null) {
@@ -218,13 +241,61 @@ abstract final class ReplayIQ {
   static void track(String name, [Map<String, Object?>? properties]) =>
       _guard(() => _sdk?.recorder.track(name, properties));
 
-  /// A line in the Console tab. [level]: `log`, `warn` or `error`.
-  static void log(String message, {String level = 'log'}) =>
-      _appEvent('console', {'level': level, 'message': message});
+  /// A line in the Console tab. [level]: `debug`, `info`, `log`, `warn` or
+  /// `error`. [data] (a map, list or model with `toJson`) is sent as the
+  /// event's `args`; [logger] names its source (like `log(name:)`).
+  ///
+  /// `dart:developer`'s `log()` can't be intercepted by an app library;
+  /// call this (or route your logging package here) instead.
+  static void log(
+    String message, {
+    String level = 'log',
+    Object? data,
+    String? logger,
+  }) => _guard(
+    () => _console.explicit(message, level: level, data: data, logger: logger),
+  );
 
-  /// Records a caught error (Console tab, AI analysis).
+  /// A caught error as an `error` console line, with its stack.
+  static void logError(Object error, {StackTrace? stack, Object? data}) =>
+      _guard(() => _console.logError(error, stack: stack, data: data));
+
+  /// Records a caught error as a `js_error` (Console tab, timeline marker,
+  /// AI analysis), like an uncaught one.
   static void recordError(Object error, StackTrace? stack) =>
       _guard(() => _sdk?.console.recordError(error, stack));
+
+  /// Records a request made outside dart:io (a platform channel, a native
+  /// SDK) or by your own interceptor. Bodies may be strings or bytes; the
+  /// always-masked rules are applied. For Dio (which dart:io capture
+  /// already records), see the README if you turn that capture off.
+  static void recordNetwork({
+    required String method,
+    required String url,
+    int status = 0,
+    int? duration,
+    String? error,
+    Map<String, String>? requestHeaders,
+    Object? requestBody,
+    Map<String, String>? responseHeaders,
+    Object? responseBody,
+    Map<String, num>? timing,
+    String? initiator,
+  }) => _guard(
+    () => _sdk?.http.record(
+      method: method,
+      url: url,
+      status: status,
+      duration: duration,
+      error: error,
+      requestHeaders: requestHeaders,
+      requestBody: requestBody,
+      responseHeaders: responseHeaders,
+      responseBody: responseBody,
+      timing: timing,
+      initiator: initiator ?? 'manual',
+    ),
+  );
 
   /// Stops recording and sending, deletes what is queued, and remembers the
   /// choice across launches until [optIn].
@@ -257,8 +328,8 @@ abstract final class ReplayIQ {
   /// logs. Works before [init] completes.
   static R runZoned<R>(R Function() body) => _console.runZoned(body);
 
-  /// A package:http client that records its requests; only needed with
-  /// `captureAllHttp: false`.
+  /// A package:http client that records its requests (headers and bodies
+  /// included); only needed when automatic network capture is off.
   static http.Client httpClient([http.Client? inner]) =>
       _sdk?.http.client(inner) ?? inner ?? http.Client();
 
@@ -366,7 +437,16 @@ class _Sdk {
     required this.recordScreen,
     required this.mode,
     required this.ledger,
+    required this.raw,
+    required this.redactor,
+    required this.networkOptions,
+    required this.networkBodies,
   });
+
+  final bool raw;
+  final Redactor redactor;
+  final NetworkOptions networkOptions;
+  final bool networkBodies;
 
   final Recorder recorder;
   final Uploader uploader;
@@ -391,6 +471,8 @@ class _Sdk {
   late final DomRecorder dom = DomRecorder(
     walker: UiWalker(
       assets: assets,
+      raw: raw,
+      redactor: redactor,
       maskAllText: maskAllText,
       maskAllImages: maskAllImages,
     ),
@@ -466,6 +548,9 @@ class _Sdk {
   late final HttpRecorder http = HttpRecorder(
     ReplayIQ._appEvent,
     isOwnTraffic: _isOwnTraffic,
+    redactor: redactor,
+    options: networkOptions,
+    bodies: networkBodies,
   );
   ErrorConsoleRecorder get console => ReplayIQ._console;
   late final ScreenRecorder screen = ScreenRecorder(

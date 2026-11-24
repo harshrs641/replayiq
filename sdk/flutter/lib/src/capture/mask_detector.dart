@@ -21,6 +21,9 @@ enum MaskSource {
 
   /// A text input (always masked).
   security,
+
+  /// A password / obscured input: painted over in both data modes.
+  password,
 }
 
 /// A rectangle painted over before the screenshot is encoded, in logical
@@ -134,7 +137,14 @@ class MaskDetector {
       if (element is RenderObjectElement && ro is RenderEditable) {
         // Inputs are always masked, whatever the context.
         final r = _visibleBounds(ro, root, currentViewport);
-        if (r != null) regions.add(MaskRegion(r, MaskSource.security));
+        if (r != null) {
+          regions.add(
+            MaskRegion(
+              r,
+              ro.obscureText ? MaskSource.password : MaskSource.security,
+            ),
+          );
+        }
       } else {
         switch (currentContext) {
           case _MaskContext.mask:

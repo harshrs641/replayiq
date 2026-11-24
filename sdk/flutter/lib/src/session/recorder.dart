@@ -55,6 +55,7 @@ class Recorder {
     this.screenSize,
     this.currentRoute,
     this.metadataExtras,
+    this.dataMode = 'masked',
     DateTime Function()? now,
     Random? random,
   }) : _now = now ?? DateTime.now,
@@ -86,6 +87,10 @@ class Recorder {
 
   /// More `metadata` keys (locale, text scale, density), read at create.
   final Map<String, Object?> Function()? metadataExtras;
+
+  /// `masked` or `raw` (Recording API v1.2 §4), sent with the session and
+  /// every batch.
+  final String dataMode;
 
   final DateTime Function() _now;
   final Random _random;
@@ -368,7 +373,9 @@ class Recorder {
       'batch_id': '${s.id}-${seq.toString().padLeft(6, '0')}',
       'platform': 'flutter',
       'sdk': sdk,
-      'device_masked': true,
+      'data_mode': dataMode,
+      // v1 compatibility: `device_masked` means masked mode.
+      if (dataMode == 'masked') 'device_masked': true,
       'flushed_at': isoUtc(_now()),
       'events': events,
       if (custom.isNotEmpty) 'custom_events': custom,
@@ -393,6 +400,7 @@ class Recorder {
       'screen_width': ?size?.width,
       'screen_height': ?size?.height,
       'sdk_version': sdk,
+      'data_mode': dataMode,
       'started_at': isoUtc(s.startedAt),
       'metadata': {
         ...store.traits,

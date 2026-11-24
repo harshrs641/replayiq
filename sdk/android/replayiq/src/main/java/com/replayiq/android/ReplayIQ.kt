@@ -13,10 +13,13 @@ import com.replayiq.android.internal.Recorder
  * class App : Application() {
  *     override fun onCreate() {
  *         super.onCreate()
- *         ReplayIQ.start(this, "<ingest key>", "https://ingest.example.com")
+ *         ReplayIQ.start(this, "<ingest key>")   // replay, console and network, data masked on the device
  *     }
  * }
  * ```
+ *
+ * The endpoint comes from `<meta-data android:name="com.replayiq.endpoint" android:value="https://…"/>`
+ * in the manifest, or pass it: `ReplayIQ.start(this, key, "https://ingest.example.com", options)`.
  *
  * Every method is static for Java (`ReplayIQ.start(...)`), safe to call from any thread and
  * never throws: SDK failures are caught and only logged when [ReplayIQOptions.debug] is on.
@@ -45,6 +48,25 @@ object ReplayIQ {
         Recorder.start(app, key, endpoint, options, context as? android.app.Activity)
     }
 
+    /**
+     * Start recording with the endpoint from the manifest (`com.replayiq.endpoint` meta-data, else
+     * [DEFAULT_ENDPOINT]): the whole setup is `ReplayIQ.start(this, "<ingest key>")`.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun start(context: Context, key: String, options: ReplayIQOptions = ReplayIQOptions()) =
+        start(context, key, manifestEndpoint(context) ?: DEFAULT_ENDPOINT, options)
+
+    /** Ingest endpoint used when none is passed or set in the manifest. */
+    const val DEFAULT_ENDPOINT = "https://ingest.replayiq.example"
+
+    private fun manifestEndpoint(context: Context): String? = try {
+        val pm = context.packageManager
+        @Suppress("DEPRECATION")
+        val ai = pm.getApplicationInfo(context.packageName, android.content.pm.PackageManager.GET_META_DATA)
+        ai.metaData?.getString("com.replayiq.endpoint")?.takeIf { it.isNotBlank() }
+    } catch (_: Throwable) { null }
+
     /** Set the user for this session (and the next). [traits] are stored as session metadata. */
     @JvmStatic
     @JvmOverloads
@@ -59,23 +81,74 @@ object ReplayIQ {
     @JvmStatic
     fun screen(name: String) = safe { Recorder.current?.screen(name) }
 
-    /** Add a `console` line. [level] is `log`, `warn` or `error`. */
-    @JvmStatic
-    @JvmOverloads
-    fun log(message: String, level: String = "log") = safe { Recorder.current?.log(message, level, null) }
-
-    /** Record a handled error as `console` (`error`) with its stack. */
-    @JvmStatic
-    fun logError(throwable: Throwable) = safe { Recorder.current?.logError(throwable) }
-
     /**
-     * Record one HTTP request (`network`). The OkHttp interceptor ([ReplayIQOkHttpInterceptor]) calls this;
-     * use it directly for other clients. [status] 0 plus [error] when no response arrived.
+     * Add a `console` line (v1.2 §2). [level]: `debug`, `info`, `log`, `warn` or `error`. [data]
+     * (a map, list or value) is sent as the line's `args`. The caller's file:line is the `source`.
+     * Card numbers and sensitive keys (`password`, `token`, …) are redacted on the device.
      */
     @JvmStatic
     @JvmOverloads
-    fun recordNetwork(method: String, url: String, status: Int, durationMs: Long, error: String? = null) =
-        safe { Recorder.current?.network(method, url, status, durationMs, error) }
+    fun log(message: String, level: String = "log", data: Any? = null) = safe {
+        Recorder.current?.log(message, level, null, data, callerSource())
+    }
+
+    /** Record a handled error as `console` (`error`) with its stack; [data] as its `args`. */
+    @JvmStatic
+    @JvmOverloads
+    fun logError(throwable: Throwable, data: Any? = null) = safe { Recorder.current?.logError(throwable, data) }
+
+    /**
+     * Record one HTTP request (`network`) from a client the SDK doesn't hook. [status] 0 plus [error]
+     * when no response arrived. Headers, bodies and [timing] (ms: `dns`, `connect`, `tls`, `ttfb`,
+     * `download`) are optional; the same redaction applies as for automatic capture.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun recordNetwork(
+        method: String,
+        url: String,
+        status: Int,
+        durationMs: Long,
+        error: String? = null,
+        requestHeaders: Map<String, String>? = null,
+        requestBody: String? = null,
+        responseHeaders: Map<String, String>? = null,
+        responseBody: String? = null,
+        timing: Map<String, Long>? = null,
+    ) = safe {
+        fun side(h: Map<String, String>?, body: String?): com.replayiq.android.internal.HttpSide? {
+            if (h == null && body == null) return null
+            val headers = h.orEmpty().mapKeys { it.key.lowercase() }
+            return com.replayiq.android.internal.HttpSide(headers, body, body?.length?.toLong() ?: -1L, false, headers["content-type"])
+        }
+        Recorder.current?.network(com.replayiq.android.internal.NetworkRecord(
+            method, url, status, durationMs, error, initiator = "manual",
+            request = side(requestHeaders, requestBody), response = side(responseHeaders, responseBody), timing = timing,
+        ))
+    }
+
+    /**
+     * Records every request of the OkHttp client built from [builder], with timing:
+     * `val client = ReplayIQ.okHttp(OkHttpClient.Builder()).build()`. Adds [ReplayIQOkHttpInterceptor]
+     * and an EventListener for dns / connect / tls / ttfb / download times (unless the app set its
+     * own EventListener; requests are still recorded). Returns [builder].
+     */
+    @JvmStatic
+    fun okHttp(builder: okhttp3.OkHttpClient.Builder): okhttp3.OkHttpClient.Builder {
+        try {
+            if (builder.interceptors().none { it is ReplayIQOkHttpInterceptor }) builder.addInterceptor(ReplayIQOkHttpInterceptor())
+            com.replayiq.android.internal.OkHttpTiming.install(builder)
+        } catch (t: Throwable) {
+            Log.w("ReplayIQ.okHttp failed", t)
+        }
+        return builder
+    }
+
+    /** `File.kt:42` of the first frame outside the SDK. */
+    private fun callerSource(): String? = try {
+        Throwable().stackTrace.firstOrNull { !it.className.startsWith("com.replayiq.android.") }
+            ?.let { "${it.fileName ?: it.className.substringAfterLast('.')}:${it.lineNumber}" }
+    } catch (_: Throwable) { null }
 
     /**
      * Report that the app was opened from a notification (`push_open`). Firebase notification opens

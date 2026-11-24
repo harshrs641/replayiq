@@ -1,4 +1,5 @@
 import MapKit
+import OSLog
 import ReplayIQ
 import SwiftUI
 
@@ -20,8 +21,10 @@ struct ExampleApp: App {
         case "nativeDom": options.recordingMode = .nativeDom
         default: options.recordingMode = .auto
         }
+        options.dataMode = env["RIQ_DATA_MODE"] == "raw" ? .raw : .masked
         ReplayIQ.start(key: key, endpoint: endpoint, options: options)
         ReplayIQ.identify("demo-user-42", traits: ["plan": "pro"])
+        if env["RIQ_DEMO_LOGS"] != nil { LogDemo.run() }
     }
 
     var body: some Scene {
@@ -184,6 +187,34 @@ struct StoreMapView: View {
         }
         .navigationTitle("Stores")
         .replayIQScreen("Store map")
+    }
+}
+
+/// Console and network traffic for checking capture end to end
+/// (launch with RIQ_DEMO_LOGS=1).
+enum LogDemo {
+    static let logger = Logger(subsystem: "io.replayiq.example", category: "checkout")
+
+    static func run() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            print("demo: print line, card 4242 4242 4242 4242")
+            NSLog("demo: NSLog line %d", 42)
+            logger.error("demo: Logger error, payment declined")
+            logger.notice("demo: Logger notice")
+            ReplayIQ.log("demo: explicit log", level: .info, data: ["cart": 3, "token": "abc"])
+            ReplayIQ.logError(NSError(domain: "Checkout", code: 7, userInfo: [NSLocalizedDescriptionKey: "card declined"]),
+                              data: ["order": 42])
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:8080/demo/pay?order=42&token=abc")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+            req.httpBody = Data(#"{"amount":65,"card_number":"4242424242424242","email":"jane@example.com"}"#.utf8)
+            URLSession.shared.dataTask(with: req).resume()
+            var up = URLRequest(url: URL(string: "http://127.0.0.1:8080/demo/upload")!)
+            up.httpMethod = "PUT"
+            up.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            URLSession(configuration: .default).uploadTask(with: up, from: Data(#"{"api_key":"k","file":"a.txt"}"#.utf8)).resume()
+        }
     }
 }
 

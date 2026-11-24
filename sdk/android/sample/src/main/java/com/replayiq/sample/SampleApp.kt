@@ -2,7 +2,6 @@ package com.replayiq.sample
 
 import android.app.Application
 import com.replayiq.android.ReplayIQ
-import com.replayiq.android.ReplayIQOkHttpInterceptor
 import com.replayiq.android.ReplayIQOptions
 import okhttp3.OkHttpClient
 
@@ -16,6 +15,7 @@ class SampleApp : Application() {
             ReplayIQOptions.Builder()
                 .debug(true)
                 .recordingMode(ReplayIQOptions.RecordingMode.valueOf(BuildConfig.REPLAYIQ_MODE))
+                .dataMode(ReplayIQOptions.DataMode.valueOf(BuildConfig.REPLAYIQ_DATA_MODE))
                 .build(),
         )
         ReplayIQ.identify("android-demo-user", mapOf("plan" to "pro"))
@@ -30,8 +30,7 @@ class SampleApp : Application() {
     }
 
     companion object {
-        val http: OkHttpClient by lazy {
-            OkHttpClient.Builder().addInterceptor(ReplayIQOkHttpInterceptor()).build()
-        }
+        /** Every request recorded, with timing (`ReplayIQOkHttpInterceptor()` alone records without timing). */
+        val http: OkHttpClient by lazy { ReplayIQ.okHttp(OkHttpClient.Builder()).build() }
     }
 }

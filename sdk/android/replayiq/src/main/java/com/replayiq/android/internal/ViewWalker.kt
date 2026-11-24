@@ -94,6 +94,8 @@ internal class ViewWalker(
 ) {
     internal var d = 1f
         private set
+    /** Raw data mode (v1.2 §4). */
+    internal val raw = options.dataMode == ReplayIQOptions.DataMode.RAW
     private val islands = ArrayList<IslandRef>()
     private var islandArea = 0f
     private var nodes = 0
@@ -133,14 +135,23 @@ internal class ViewWalker(
 
     private fun node(v: View, fx: Float, fy: Float): DomNode? {
         if (v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) return null
-        val kind = classify(v)
+        var kind = classify(v)
         if (kind == K_SKIP) return null
+        // Raw data mode: what masked mode would hide is sent with its content and "masked": true
+        // (the server builds the masked copy). Passwords are never sent.
+        var rawMasked = false
+        if (kind == K_MASK && raw && !(v is TextView && v !is EditText && ViewInspector.isPassword(v))) {
+            rawMasked = true
+            kind = classifyContent(v)
+            if (kind == K_SKIP) return null
+        }
         nodes++
         val ids = idsOf(v)
         val w = v.width
         val h = v.height
         val top = DomNode(ids.id, "view").frame(fx / d, fy / d, w / d, h / d)
         common(top, v, ids)
+        if (rawMasked) top.masked = true
 
         if (kind == K_MASK) {
             top.k = "mask"
@@ -498,13 +509,13 @@ internal class ViewWalker(
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) -> "email"
             else -> "text"
         }
-        // Never the value: only its length (drawn as dots) and the hint. Passwords: not even the
-        // length, only that they have content. Plus the field's text style, hint colour and text
-        // insets, so the replay draws it like the app.
+        // Never the value: only its length (drawn as dots) and the hint.
+        // Passwords: no value and no length, in both data modes (v1.2 §4). Raw mode: the value.
         val password = type == "password"
         val length = et.text?.length ?: 0
         n.input = DomNode.InputInfo(type, et.hint?.toString()?.takeIf { it.isNotBlank() }?.let { ViewInspector.clean(it) },
-            if (password) 0 else length, et.isFocused,
+            if (password) 0 else length, et.isFocused, if (raw && !password) et.text?.toString() else null,
+            // The field's own text style, hint colour and text insets, so the replay draws it like the app.
             style = textInfo(et, "", et.currentTextColor, ids),
             pc = et.currentHintTextColor,
             filled = password && length > 0,
@@ -569,6 +580,11 @@ internal class ViewWalker(
             else -> inspector.isMasked(v)
         }
         if (masked) return K_MASK
+        return classifyContent(v)
+    }
+
+    /** The kind of [v] ignoring masking. */
+    private fun classifyContent(v: View): Int {
         if (ComposeSupport.isComposeView(v)) return K_COMPOSE
         val cls = v.javaClass
         val cached = kinds[cls]

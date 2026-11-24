@@ -185,6 +185,7 @@ class ScreenRecorder {
       'height': size.height.round(),
       'image': image,
       'keyframe': keyframe,
+      if (frame.maskRects.isNotEmpty) 'mask_rects': frame.maskRects,
     });
   }
 }

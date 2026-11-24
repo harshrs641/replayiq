@@ -3,7 +3,7 @@ package com.replayiq.android.internal
 /** Logcat logging, only when ReplayIQOptions.debug is on. Never throws. */
 internal object Log {
     @Volatile var enabled = false
-    private const val TAG = "ReplayIQ"
+    const val TAG = "ReplayIQ"
 
     fun d(msg: String) {
         if (enabled) try { android.util.Log.d(TAG, msg) } catch (_: Throwable) {}

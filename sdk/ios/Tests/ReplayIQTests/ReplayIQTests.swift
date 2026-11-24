@@ -344,27 +344,34 @@ final class MaskingAndSelectorTests: XCTestCase {
 
 final class NetworkAndCrashTests: XCTestCase {
     func testNetworkFilters() {
-        NetworkRecorder.ignoredHosts.set(["ingest.example.com"])
+        NetworkRecorder.config.set(NetworkRecorder.Config(ignoredHosts: ["ingest.example.com"],
+                                                          ignoreUrls: ["https://cdn.example.com/static"]))
         XCTAssertFalse(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "https://ingest.example.com/api/v1/events")!)))
         XCTAssertTrue(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "https://api.example.com/cart")!)))
+        XCTAssertFalse(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "https://cdn.example.com/static/a.js")!)))
         XCTAssertFalse(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "file:///tmp/x")!)))
         // The SDK's own endpoint: only its upload routes are skipped.
-        NetworkRecorder.ignoredHosts.set([])
-        NetworkRecorder.ownEndpoint.set(URL(string: "http://localhost:8080"))
+        NetworkRecorder.config.set(NetworkRecorder.Config(endpoint: URL(string: "http://localhost:8080")))
         XCTAssertFalse(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "http://localhost:8080/api/v1/events")!)))
         XCTAssertFalse(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "http://localhost:8080/api/v1/assets")!)))
         XCTAssertTrue(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "http://localhost:8080/demo/prices")!)))
         XCTAssertTrue(NetworkRecorder.shouldRecord(URLRequest(url: URL(string: "http://localhost:9999/api/v1/events")!)))
-        NetworkRecorder.ownEndpoint.set(nil)
-        NetworkRecorder.includeQuery.set(false)
-        XCTAssertEqual(NetworkRecorder.displayURL(URL(string: "https://u:p@api.example.com/a?token=1#f")), "https://api.example.com/a")
+        // Full URLs (v1.2), sensitive query values masked; no credentials or fragment.
+        NetworkRecorder.config.set(NetworkRecorder.Config())
+        XCTAssertEqual(NetworkRecorder.displayURL(URL(string: "https://u:p@api.example.com/a?token=1&order=42#f")),
+                       "https://api.example.com/a?token=%5Bredacted%5D&order=42")
+        NetworkRecorder.config.set(NetworkRecorder.Config(includeQuery: false))
+        XCTAssertEqual(NetworkRecorder.displayURL(URL(string: "https://api.example.com/a?order=42")), "https://api.example.com/a")
+        NetworkRecorder.config.set(NetworkRecorder.Config())
     }
 
     func testConfigurationsGetTheProtocol() {
-        NetworkRecorder.install(ignoredHosts: [], endpoint: nil, includeQuery: false)
+        NetworkRecorder.installHooks()
         let c = URLSessionConfiguration.default
         XCTAssertTrue(c.protocolClasses?.first == ReplayIQURLProtocol.self)
         XCTAssertTrue(URLSessionConfiguration.ephemeral.protocolClasses?.first == ReplayIQURLProtocol.self)
+        let custom = ReplayIQ.urlSessionConfiguration(URLSessionConfiguration.background(withIdentifier: "x"))
+        XCTAssertTrue(custom.protocolClasses?.first == ReplayIQURLProtocol.self)
     }
 
     func testSignalReportParsing() throws {

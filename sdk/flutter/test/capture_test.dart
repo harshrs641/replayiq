@@ -151,7 +151,10 @@ void main() {
         ),
       );
       expect(regions.length, 2);
-      expect(regions.every((r) => r.source == MaskSource.security), isTrue);
+      expect(regions.map((r) => r.source), [
+        MaskSource.security,
+        MaskSource.password,
+      ]);
       final editable = tester.getRect(find.byType(EditableText).first);
       expect(regions.first.bounds.overlaps(editable), isTrue);
     });

@@ -57,7 +57,12 @@ class CapturedFrame {
     required this.logicalSize,
     required this.capturedAt,
     required this.maskCount,
+    this.maskRects = const [],
   });
+
+  /// Raw mode: what masked mode would paint over, `[x, y, w, h]` in
+  /// logical points (sent as `mask_rects`).
+  final List<List<double>> maskRects;
 
   final Uint8List jpeg;
 
@@ -94,7 +99,12 @@ class ScreenCapturer {
     this.encode = nativeJpegEncoder,
     this.scale = 1.0,
     this.quality = 60,
+    this.raw = false,
   });
+
+  /// Raw data mode: only password fields are painted over; the other
+  /// regions are reported as `mask_rects` instead.
+  final bool raw;
 
   final MaskDetector detector;
   final JpegEncoder encode;
@@ -129,6 +139,7 @@ class ScreenCapturer {
           logicalSize: frame.size,
           capturedAt: frame.at,
           maskCount: frame.maskCount,
+          maskRects: frame.rects,
         ),
       );
     } catch (e) {
@@ -240,8 +251,27 @@ class ScreenCapturer {
     ui.Image? raw;
     try {
       raw = await rawFuture;
-      final masked = await _paintMasks(raw, masks.regions);
-      return _Masked(masked, size, capturedAt, masks.regions.length);
+      final painted = [
+        for (final r in masks.regions)
+          if (!this.raw || r.source == MaskSource.password) r,
+      ];
+      final rects = this.raw
+          ? [
+              for (final r in masks.regions)
+                if (r.source != MaskSource.password)
+                  [
+                    for (final v in [
+                      r.bounds.left,
+                      r.bounds.top,
+                      r.bounds.width,
+                      r.bounds.height,
+                    ])
+                      (v * 10).roundToDouble() / 10,
+                  ],
+            ]
+          : const <List<double>>[];
+      final masked = await _paintMasks(raw, painted);
+      return _Masked(masked, size, capturedAt, painted.length, rects);
     } catch (e) {
       return CaptureFailed('$e');
     } finally {
@@ -276,7 +306,8 @@ class ScreenCapturer {
 }
 
 class _Masked {
-  _Masked(this.image, this.size, this.at, this.maskCount);
+  _Masked(this.image, this.size, this.at, this.maskCount, this.rects);
+  final List<List<double>> rects;
   final ui.Image image;
   final Size size;
   final DateTime at;

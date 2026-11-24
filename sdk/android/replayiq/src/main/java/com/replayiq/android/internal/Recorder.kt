@@ -30,7 +30,7 @@ internal class Recorder internal constructor(
     private val app: Application,
     private val key: String,
     endpoint: String,
-    private val options: ReplayIQOptions,
+    internal val options: ReplayIQOptions,
     sender: HttpSender = UrlConnectionSender,
     private val clock: () -> Long = System::currentTimeMillis,
     private val random: () -> Double = Math::random,
@@ -50,6 +50,14 @@ internal class Recorder internal constructor(
     internal val signals = Signals(app, worker, ::addEvent, clock, { currentScreen }, options.captureNetworkQuery)
     private val touches = TouchTracker(inspector, ::addEvent, clock)
     private val inputs = InputWatcher(inspector, ::addEvent, clock)
+    /** Always-masked rules (v1.2 §4) for console and network, in both data modes. */
+    internal val redactor = Redactor(options.redactHeaders, options.maskBodyKeys)
+    private val logcat: LogcatCapture? = if (!options.captureConsole) null else LogcatCapture(
+        android.os.Process.myPid(),
+        // The SDK's own lines; React Native's JS console arrives through ReplayIQ.log.
+        setOf(Log.TAG, STATS_TAG) + if (options.platform == "react-native") setOf("ReactNativeJS") else emptySet(),
+        { e -> addEvent(Events.console(e.ts, e.level, e.message, e.stack, redactor, logger = e.tag)) },
+    )
 
     // Buffer (any thread).
     private val bufferLock = Any()
@@ -105,6 +113,8 @@ internal class Recorder internal constructor(
         if (options.captureCrashes) CrashHandler.install(::onCrash)
         app.registerActivityLifecycleCallbacks(callbacks)
         signals.start(lateStart = startActivity != null)
+        if (!optedOut) logcat?.start()
+        if (options.captureNetwork) ReactNativeNetwork.hook()
         worker.post {
             restoreOrStartSession()
             uploader.kick()
@@ -195,6 +205,7 @@ internal class Recorder internal constructor(
     fun optOut() {
         optedOut = true
         store.optedOut = true
+        logcat?.stop()
         synchronized(bufferLock) { buffer = ArrayList(); custom = ArrayList(); bufferBytes = 0 }
         worker.post {
             synchronized(sessionLock) { session = null; store.save(null) }
@@ -208,6 +219,7 @@ internal class Recorder internal constructor(
         if (!optedOut) return
         optedOut = false
         store.optedOut = false
+        logcat?.start()
         worker.post { if (session == null && !stopped) newSession() }
     }
 
@@ -215,6 +227,7 @@ internal class Recorder internal constructor(
 
     private fun disableForRun() {
         disabled = true
+        logcat?.stop()
         synchronized(bufferLock) { buffer = ArrayList(); custom = ArrayList(); bufferBytes = 0 }
         main.post { updateCapture() }
     }
@@ -238,7 +251,10 @@ internal class Recorder internal constructor(
     /** Rough serialised size: screenshots by their image, Native DOM events by their JSON. */
     private fun eventSize(e: JSONObject): Long {
         val sub = e.optString("subtype")
-        return if (sub == "ui_snapshot" || sub == "ui_mutation") e.toString().length.toLong() else e.optString("image").length + 256L
+        return when (sub) {
+            "ui_snapshot", "ui_mutation", "network", "console" -> e.toString().length.toLong()
+            else -> e.optString("image").length + 256L
+        }
     }
 
     fun identify(id: String, t: Map<String, String>?) {
@@ -290,17 +306,38 @@ internal class Recorder internal constructor(
         ReplayIQOptions.RecordingMode.AUTO -> screenshotScreen != null && screenshotScreen == currentScreen
     }
 
-    fun log(message: String, level: String, stack: String?) = addEvent(Events.console(clock(), level, message, stack))
+    /** Explicit `console` (ReplayIQ.log / logError): [data] → args, the caller as source. */
+    fun log(message: String, level: String, stack: String?, data: Any? = null, source: String? = null, logger: String? = null) =
+        addEvent(Events.console(clock(), level, message, stack, redactor, Json.args(data), source, logger))
 
     fun recordError(message: String, stack: String?, filename: String?, line: Int, column: Int) =
         addEvent(Events.runtimeError(clock(), message, stack, filename, line, column))
 
-    fun logError(t: Throwable) =
-        log("${t.javaClass.name}: ${t.message ?: ""}", "error", android.util.Log.getStackTraceString(t))
+    fun logError(t: Throwable, data: Any? = null, source: String? = null) =
+        log("${t.javaClass.name}: ${t.message ?: ""}".trimEnd(' ', ':'), "error", android.util.Log.getStackTraceString(t), data,
+            source ?: t.stackTrace.firstOrNull()?.let { f -> "${f.fileName ?: f.className}:${f.lineNumber}" })
 
-    fun network(method: String, url: String, status: Int, durationMs: Long, error: String?) {
-        if (url.startsWith("$endpoint/api/v1/sessions") || url.startsWith("$endpoint/api/v1/events")) return // our own uploads
-        addEvent(Events.network(clock(), method, Events.sanitizeUrl(url, options.captureNetworkQuery), status, durationMs, error))
+    fun network(method: String, url: String, status: Int, durationMs: Long, error: String?) =
+        network(NetworkRecord(method, url, status, durationMs, error))
+
+    /** A request (v1.2 §3), redacted with the always-masked rules. Any thread. */
+    fun network(r: NetworkRecord) {
+        if (!options.captureNetwork || ignoresUrl(r.url)) return
+        val ts = if (r.startedAt > 0) r.startedAt else clock() - r.durationMs.coerceAtLeast(0)
+        addEvent(Events.network(ts, r, redactor, options.captureNetworkBodies, options.maxBodyBytes, options.captureNetworkQuery))
+    }
+
+    /** The SDK's own uploads, and `network.ignoreUrls` (prefixes or `*` patterns). */
+    fun ignoresUrl(url: String): Boolean {
+        if (url.startsWith("$endpoint/api/v1/sessions") || url.startsWith("$endpoint/api/v1/events") ||
+            url.startsWith("$endpoint${AssetStore.PATH}")) return true
+        for (p in ignore) if (p.matches(url)) return true
+        return false
+    }
+
+    private val ignore: List<Regex> = options.ignoreUrls.filter { it.isNotBlank() }.map { p ->
+        if (p.contains('*')) Regex(p.split('*').joinToString(".*") { Regex.escape(it) })
+        else Regex(Regex.escape(p) + ".*")
     }
 
     fun flushAsync() { worker.post { flush() } }
@@ -350,7 +387,8 @@ internal class Recorder internal constructor(
                 .put("batch_id", String.format(Locale.US, "%s-%06d", s.id, s.seq))
                 .put("platform", options.platform)
                 .put("sdk", sdkId)
-                .put("device_masked", true)
+                .put("data_mode", options.dataMode.wire)
+                .apply { if (options.dataMode == ReplayIQOptions.DataMode.MASKED) put("device_masked", true) }
                 .put("flushed_at", Json.iso8601(now))
                 .put("events", JSONArray(chunk))
             options.projectId?.let { body.put("project_id", it) }
@@ -374,6 +412,7 @@ internal class Recorder internal constructor(
             .put("text_scale", app.resources.configuration.fontScale.toDouble())
             .put("screen_density", dm.density.toDouble())
             .put("recording_mode", options.recordingMode.name.lowercase(Locale.US))
+            .put("data_mode", options.dataMode.wire)
         traits.forEach { (k, v) -> if (!meta.has(k)) meta.put(k, v) }
         return JSONObject()
             .put("session_id", s.id)
@@ -385,6 +424,7 @@ internal class Recorder internal constructor(
             .put("screen_height", (dm.heightPixels / dm.density).roundToInt())
             .put("sdk_version", sdkId)
             .put("started_at", Json.iso8601(s.startedAt))
+            .put("data_mode", options.dataMode.wire)
             .put("metadata", meta)
     }
 
@@ -531,7 +571,7 @@ internal class Recorder internal constructor(
         const val STATS_TAG = "ReplayIQStats"
 
         @Volatile var current: Recorder? = null
-            private set
+            internal set // tests
 
         @Synchronized
         fun start(app: Application, key: String, endpoint: String, options: ReplayIQOptions, activity: Activity?) {

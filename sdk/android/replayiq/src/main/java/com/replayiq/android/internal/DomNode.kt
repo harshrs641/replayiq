@@ -37,6 +37,8 @@ internal class DomNode(val id: Int, var k: String) {
     var hint: String? = null
     /** Text rebuilt from accessibility data: font and position are estimates. */
     var approx = false
+    /** Raw data mode (v1.2 §4): masked mode would hide this node; its content is sent anyway. */
+    var masked = false
 
     /** Not serialised: selector of a scroll node, for the `scroll` signal. */
     var selector: String? = null
@@ -52,8 +54,9 @@ internal class DomNode(val id: Int, var k: String) {
         val align: String?, val lineHeight: Float, val maxLines: Int, val font: String? = null,
     )
 
+    /** [v]: the value, raw data mode only (never for passwords). */
     data class InputInfo(
-        val type: String, val ph: String?, val len: Int, val focus: Boolean,
+        val type: String, val ph: String?, val len: Int, val focus: Boolean, val v: String? = null,
         /** How the field draws its text (its `v` is never serialised here). */
         val style: TextInfo? = null,
         /** Hint colour. */
@@ -84,10 +87,11 @@ internal class DomNode(val id: Int, var k: String) {
         }
         if (s.length() > 0) o.put("s", s)
         role?.let { o.put("role", it) }
-        label?.let { o.put("label", it) }
+        label?.let { o.put("label", CARDS.cards(it)) }
         if (approx) o.put("approx", true)
+        if (masked) o.put("masked", true)
         tx?.let { t ->
-            val j = JSONObject().put("v", t.v).put("size", r1(t.size)).put("col", color(t.color))
+            val j = JSONObject().put("v", CARDS.cards(t.v)).put("size", r1(t.size)).put("col", color(t.color))
             if (t.weight != 400) j.put("w", t.weight)
             if (t.italic) j.put("i", true)
             t.align?.let { j.put("al", it) }
@@ -106,6 +110,7 @@ internal class DomNode(val id: Int, var k: String) {
             i.ph?.let { j.put("ph", it) }
             if (i.len > 0) j.put("len", i.len)
             if (i.focus) j.put("focus", true)
+            if (i.v != null && i.type != "password") j.put("v", CARDS.cards(i.v))
             i.style?.let { t ->
                 val tj = JSONObject().put("size", r1(t.size)).put("col", color(t.color))
                 if (t.weight != 400) tj.put("w", t.weight)
@@ -137,6 +142,9 @@ internal class DomNode(val id: Int, var k: String) {
     fun count(): Int { var n = 1; for (child in c) n += child.count(); return n }
 
     companion object {
+        /** Card numbers are redacted from text and values in both data modes (v1.2 §4). */
+        private val CARDS = Redactor.DEFAULT
+
         fun color(argb: Int): String = "#" + String.format(java.util.Locale.US, "%08X", argb)
 
         // Rounded so sub-pixel jitter doesn't produce updates; whole numbers serialise as ints.

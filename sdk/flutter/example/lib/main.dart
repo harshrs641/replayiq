@@ -24,6 +24,9 @@ const key = String.fromEnvironment('RIQ_KEY', defaultValue: 'verify');
 /// auto (default), nativeDom or screenshot.
 const mode = String.fromEnvironment('RIQ_MODE', defaultValue: 'auto');
 
+/// masked (default) or raw: what leaves the device.
+const dataMode = String.fromEnvironment('RIQ_DATA_MODE', defaultValue: 'masked');
+
 /// Seconds of scripted use to measure, 0 = off.
 const autopilot = int.fromEnvironment('RIQ_AUTOPILOT');
 
@@ -58,6 +61,7 @@ void main() => ReplayIQ.runZoned(() async {
     userId: 'demo_user_1',
     userTraits: {'plan': 'pro'},
     recordingMode: RecordingMode.values.byName(mode),
+    dataMode: DataMode.values.byName(dataMode),
     debug: true,
   );
   productImage = await _makeImage();
@@ -164,7 +168,16 @@ class CheckoutScreen extends StatelessWidget {
           OutlinedButton(
             key: pricesKey,
             onPressed: () async {
-              final res = await http.get(Uri.parse('$endpoint/demo/prices'));
+              // Network tab: headers and bodies both ways; the auth header
+              // and the card number are redacted on the device.
+              final res = await http.post(
+                Uri.parse('$endpoint/demo/prices?order=42'),
+                headers: {
+                  'Authorization': 'Bearer demo-token',
+                  'Content-Type': 'application/json',
+                },
+                body: '{"sku": "earbuds", "card": "4242424242424242"}',
+              );
               // ignore: avoid_print
               print('Prices request returned ${res.statusCode}');
             },
@@ -173,14 +186,26 @@ class CheckoutScreen extends StatelessWidget {
           const SizedBox(height: 12),
           // Console tab + AI analysis: an error thrown in a tap handler.
           OutlinedButton(
-            onPressed: () =>
-                throw StateError('Coupon service returned no discount'),
+            onPressed: () {
+              try {
+                throw StateError('Coupon service returned no discount');
+              } catch (e, st) {
+                // Explicit logging: an error line with its stack and data.
+                ReplayIQ.logError(e, stack: st, data: {'coupon': 'SAVE10'});
+                rethrow; // and an uncaught error (js_error)
+              }
+            },
             child: const Text('Apply coupon (throws)'),
           ),
           const SizedBox(height: 12),
           TextButton(
             onPressed: () {
-              debugPrint('Flushing on request');
+              ReplayIQ.log(
+                'Flushing on request',
+                level: 'info',
+                data: {'cart': 3, 'total': 65},
+                logger: 'checkout',
+              );
               ReplayIQ.flush();
             },
             child: const Text('Flush now'),

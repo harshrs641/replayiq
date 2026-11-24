@@ -1,20 +1,64 @@
 import Foundation
 import UIKit
 
-/// Log level of `ReplayIQ.log(_:level:)`, sent as a `console` event.
+/// Log level of `ReplayIQ.log(_:level:data:)`, sent as a `console` event.
 @objc(ReplayIQLogLevel)
 public enum ReplayIQLogLevel: Int {
     case log = 0
     case warn = 1
     case error = 2
+    case debug = 3
+    case info = 4
 
     var name: String {
         switch self {
         case .log: return "log"
         case .warn: return "warn"
         case .error: return "error"
+        case .debug: return "debug"
+        case .info: return "info"
         }
     }
+}
+
+/// What leaves the device (Recording API v1.2 §4). Card numbers, secure
+/// fields, secret headers and sensitive keys are masked in both modes.
+@objc(ReplayIQDataMode)
+public enum ReplayIQDataMode: Int {
+    /// Nothing sensitive leaves the device: input values, masked views and
+    /// screenshot masks are applied on the device (the default).
+    case masked = 0
+    /// Send what the app shows (except the always-masked list) plus what the
+    /// server needs to build a masked copy. Use only where your policy allows.
+    case raw = 1
+
+    var name: String { self == .raw ? "raw" : "masked" }
+}
+
+/// The three streams and whether network bodies are captured.
+@objc(ReplayIQCaptureOptions)
+public final class ReplayIQCaptureOptions: NSObject {
+    /// Record the screen (Native DOM or screenshots).
+    @objc public var replay = true
+    /// Automatic console capture: print / NSLog and the app's os_log / Logger.
+    @objc public var console = true
+    /// Automatic network capture (URLSession).
+    @objc public var network = true
+    /// Capture request and response bodies (text only, up to `network.maxBodyBytes`).
+    @objc public var networkBodies = true
+}
+
+/// Network capture settings.
+@objc(ReplayIQNetworkOptions)
+public final class ReplayIQNetworkOptions: NSObject {
+    /// Body size kept per request/response; longer bodies are truncated.
+    @objc public var maxBodyBytes = 65_536
+    /// URL prefixes never recorded (the SDK's own upload routes always are skipped).
+    @objc public var ignoreUrls: [String] = []
+    /// Extra header names whose values are replaced by "[redacted]".
+    @objc public var redactHeaders: [String] = []
+    /// Extra JSON / form / query keys whose values are replaced by "[redacted]".
+    @objc public var maskBodyKeys: [String] = []
 }
 
 /// How screens are recorded.
@@ -33,6 +77,12 @@ public enum ReplayIQRecordingMode: Int {
 /// `ReplayIQ.start` to use them all.
 @objc(ReplayIQOptions)
 public final class ReplayIQOptions: NSObject {
+    /// Masked (default) or raw: governs replay, console and network data.
+    @objc public var dataMode: ReplayIQDataMode = .masked
+    /// Which streams are recorded.
+    @objc public let capture = ReplayIQCaptureOptions()
+    /// Network capture settings.
+    @objc public let network = ReplayIQNetworkOptions()
     /// Share of sessions recorded, 0–1. Decided once per session.
     @objc public var sampleRate: Double = 1.0
     /// Paint over every UITextField / UITextView (SwiftUI TextField, SecureField,
@@ -42,14 +92,21 @@ public final class ReplayIQOptions: NSObject {
     @objc public var maskAllText = false
     /// Native DOM, screenshots, or Native DOM with a screenshot fallback.
     @objc public var recordingMode: ReplayIQRecordingMode = .auto
-    /// Record the screen at all. Off: only app events (navigate, network, ...) are sent.
-    @objc public var captureScreens = true
+    /// Same as `capture.replay`.
+    @objc public var captureScreens: Bool {
+        get { capture.replay }
+        set { capture.replay = newValue }
+    }
     /// Mobile signals: lifecycle, app start, screen load, jank, hangs,
     /// memory, keyboard, orientation, connectivity, deep links, push opens,
     /// permissions, thermal and power state, focus and blur.
     @objc public var captureSignals = true
     @objc public var captureTouches = true
-    @objc public var captureNetwork = true
+    /// Same as `capture.network`.
+    @objc public var captureNetwork: Bool {
+        get { capture.network }
+        set { capture.network = newValue }
+    }
     @objc public var captureCrashes = true
     /// Send `navigate` when a UIKit view controller appears.
     @objc public var trackViewControllers = true
@@ -58,8 +115,9 @@ public final class ReplayIQOptions: NSObject {
     /// Screenshot scale (pixels per point), at most 2.
     @objc public var imageScale: CGFloat = 1.5
     @objc public var jpegQuality: CGFloat = 0.6
-    /// Include query strings in `network` URLs.
-    @objc public var networkIncludeQuery = false
+    /// Include query strings in `network` URLs (values of sensitive keys are
+    /// always masked). v1.2 records full URLs: on by default.
+    @objc public var networkIncludeQuery = true
     /// Hosts never recorded as `network` events (the ingest host always is).
     @objc public var networkIgnoredHosts: [String] = []
     @objc public var flushInterval: TimeInterval = 5
@@ -139,10 +197,54 @@ public final class ReplayIQ: NSObject {
         Recorder.shared?.recordError(message, stack: stack, filename: filename, line: line, column: column)
     }
 
-    /// Sends a log line to the Console tab.
+    /// Sends a log line to the Console tab. `data` becomes the event's `args`;
+    /// the caller's file and line become its `source`.
+    public static func log(_ message: String, level: ReplayIQLogLevel = .log, data: [String: Any]? = nil,
+                           file: String = #fileID, line: Int = #line) {
+        Recorder.shared?.log(message, level: level, data: data, source: "\(file):\(line)")
+    }
+
+    /// Objective-C: `[ReplayIQ log:level:]`.
+    @available(swift, obsoleted: 1.0)
     @objc(log:level:)
-    public static func log(_ message: String, level: ReplayIQLogLevel = .log) {
-        Recorder.shared?.log(message, level: level)
+    public static func objcLog(_ message: String, level: ReplayIQLogLevel) {
+        Recorder.shared?.log(message, level: level, data: nil, source: nil)
+    }
+
+    /// Objective-C: `[ReplayIQ log:level:data:]`.
+    @available(swift, obsoleted: 1.0)
+    @objc(log:level:data:)
+    public static func objcLog(_ message: String, level: ReplayIQLogLevel, data: [String: Any]?) {
+        Recorder.shared?.log(message, level: level, data: data, source: nil)
+    }
+
+    /// Logs an error at level `error`, with its domain, code and the current stack.
+    @objc(logError:data:)
+    public static func logError(_ error: Error, data: [String: Any]? = nil) {
+        Recorder.shared?.logError(error, data: data)
+    }
+
+    /// A configuration whose sessions are recorded. Sessions built from
+    /// `.default` / `.ephemeral` configurations and `URLSession.shared` are
+    /// recorded automatically; use this for configurations made another way.
+    @objc(urlSessionConfiguration:)
+    public static func urlSessionConfiguration(_ base: URLSessionConfiguration) -> URLSessionConfiguration {
+        base.protocolClasses = ReplayIQURLProtocol.prepend(base.protocolClasses)
+        return base
+    }
+
+    /// Records a request made outside URLSession (e.g. a custom HTTP stack).
+    /// Headers, bodies and the URL get the same redaction as captured requests.
+    /// `timing` keys: dns, connect, tls, ttfb, download (ms).
+    @objc(recordNetworkWithMethod:url:status:duration:requestHeaders:requestBody:responseHeaders:responseBody:error:timing:)
+    public static func recordNetwork(method: String, url: String, status: Int, duration: TimeInterval,
+                                     requestHeaders: [String: String]? = nil, requestBody: String? = nil,
+                                     responseHeaders: [String: String]? = nil, responseBody: String? = nil,
+                                     error: String? = nil, timing: [String: NSNumber]? = nil) {
+        NetworkRecorder.recordManual(method: method, url: url, status: status, duration: duration,
+                                     requestHeaders: requestHeaders, requestBody: requestBody,
+                                     responseHeaders: responseHeaders, responseBody: responseBody,
+                                     error: error, timing: timing)
     }
 
     /// Stops recording and drops anything not yet sent. Remembered across launches.

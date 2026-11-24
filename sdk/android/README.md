@@ -2,10 +2,13 @@
 
 > How it records, what it sends and how a recording replays: [RECORDING.md](RECORDING.md).
 
-Session replay for native Android apps (Views and Jetpack Compose). It records masked screenshots,
-touches, screens, clicks, rage clicks, text-field edits (never the values), console lines, network
-requests and crashes, and sends them to ReplayIQ using the
-[Recording API v1](../../docs/sdk/recording-api-v1.md).
+Session replay for native Android apps (Views, Jetpack Compose, React Native). It records three
+streams: **rendering** (the screen as a Native DOM, or screenshots), **console logs** (the app's own
+Logcat and `System.out` / `err`, plus `ReplayIQ.log`) and **network logs** (OkHttp, with headers,
+bodies and timing), along with touches, screens, clicks, gestures and crashes, using the
+[Recording API v1](../../docs/sdk/recording-api-v1.md), [v1.1](../../docs/sdk/recording-api-v1.1-native-dom.md)
+and [v1.2](../../docs/sdk/recording-api-v1.2-data-mode.md). A **data mode** (masked or raw) decides
+what leaves the device for all three streams.
 
 - Kotlin library, AAR, **minSdk 24**, compileSdk 35, Java 17 bytecode. No required dependencies.
 - Optional: Jetpack Compose (masking + tap labels), AndroidX Fragment (fragment screens), OkHttp
@@ -32,28 +35,48 @@ The AAR ships its consumer ProGuard/R8 rules and the `INTERNET` permission.
 
 ## Start
 
-Call `start` once, in `Application.onCreate()`:
+One call, once, in `Application.onCreate()`. With the defaults it records the screen, console and
+network, with data masked on the device:
 
 ```kotlin
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
-        ReplayIQ.start(
-            this,
-            "<ingest key>",                       // for now: the project id
-            "https://ingest.replayiq.example",    // your ingest host (emulator → local stack: http://10.0.2.2:8080)
-            ReplayIQOptions.Builder()
-                .sampleRate(1.0)
-                .debug(BuildConfig.DEBUG)         // Logcat tag "ReplayIQ"
-                .build(),
-        )
+        ReplayIQ.start(this, "<ingest key>")
     }
 }
 ```
 
+The ingest host comes from the manifest (else `ReplayIQ.DEFAULT_ENDPOINT`):
+
+```xml
+<application …>
+    <meta-data android:name="com.replayiq.endpoint" android:value="https://ingest.your-host.example" />
+</application>
+```
+
+or pass it, with options:
+
+```kotlin
+ReplayIQ.start(this, "<ingest key>", "https://ingest.your-host.example",   // emulator → local stack: http://10.0.2.2:8080
+    ReplayIQOptions.Builder()
+        .dataMode(ReplayIQOptions.DataMode.MASKED)        // or RAW (see "Data mode")
+        .capture(true, true, true, true)                  // replay, console, network, network bodies
+        .network(65_536, listOf("https://maps.example.com/"), listOf("x-session-id"), listOf("iban"))
+        .debug(BuildConfig.DEBUG)                         // Logcat tag "ReplayIQ"
+        .build())
+```
+
 ```java
-ReplayIQ.start(this, "<ingest key>", "https://ingest.replayiq.example",
-        new ReplayIQOptions.Builder().sampleRate(0.25).build());
+ReplayIQ.start(this, "<ingest key>", "https://ingest.your-host.example",
+        new ReplayIQOptions.Builder().dataMode(ReplayIQOptions.DataMode.RAW).sampleRate(0.25).build());
+```
+
+For network logs, build OkHttp clients through the SDK (React Native's client is hooked
+automatically):
+
+```kotlin
+val client = ReplayIQ.okHttp(OkHttpClient.Builder()).build()
 ```
 
 Starting later (for example after a consent dialog) works too: pass the current `Activity` as the
@@ -67,12 +90,15 @@ for that host.
 
 | Call | What it does |
 |---|---|
-| `start(context, key, endpoint[, options])` | Start recording. Later calls are ignored (after `stop()` they resume recording). |
+| `start(context, key[, options])`, `start(context, key, endpoint[, options])` | Start recording (endpoint from the `com.replayiq.endpoint` manifest meta-data when not passed). Later calls are ignored (after `stop()` they resume recording). |
 | `identify(userId[, traits])` | Sets `user_id` (and string traits as session metadata). Call it before the first flush (≈5 s after start) to land on the current session — see *Known limitations*. |
 | `track(name[, properties])` | App event, sent as `custom_events`. |
 | `screen(name)` | Names the current screen (`navigate`). Activities and fragments are automatic; use this for Compose navigation. Called during an activity's creation, it replaces that activity's automatic name. |
-| `log(message[, level])`, `logError(throwable)` | `console` lines (`log` / `warn` / `error`). |
-| `recordNetwork(method, url, status, durationMs[, error])` | A `network` event for HTTP clients other than OkHttp. |
+| `log(message[, level[, data]])` | A `console` line: level `debug` / `info` / `log` / `warn` / `error`; `data` (map, list or value) → `args`; the caller's `File.kt:line` → `source`. |
+| `logError(throwable[, data])` | A `console` `error` with the throwable's stack. |
+| `okHttp(builder)` | Adds the network interceptor and the timing `EventListener` to an `OkHttpClient.Builder`; returns it. |
+| `ReplayIQOkHttpInterceptor()` | The interceptor alone (requests recorded without timing). |
+| `recordNetwork(method, url, status, durationMs[, error, requestHeaders, requestBody, responseHeaders, responseBody, timing])` | A `network` event from another HTTP client; redacted like automatic capture. |
 | `mask(view)`, `unmask(view)` | Paint a view over / record a view a default rule would mask. |
 | `optOut()`, `optIn()`, `isOptedOut` | Consent. Opting out drops the buffered and queued data and is remembered across launches. |
 | `stop()` | End the session (sends `…/end`) and stop recording. |
@@ -92,10 +118,13 @@ All calls are safe on any thread and never throw.
 | `maskAllText` | false | Every TextView / Compose `Text` (and inputs). |
 | `maskAllImages` | false | Every ImageView / Compose `Image`. |
 | `maskWebViews` | false | WebView contents. |
-| `captureScreens` | true | Off: touches and app events only. |
+| `dataMode` | `MASKED` | `MASKED` or `RAW`: what leaves the device (see *Data mode*). |
+| `capture(replay, console, network, networkBodies)` | all true | The v1.2 capture flags in one call; also `captureReplay`, `captureConsole`, `captureNetwork`, `captureNetworkBodies`. |
+| `network(maxBodyBytes, ignoreUrls, redactHeaders, maskBodyKeys)` | 65536, [], [], [] | The v1.2 network options in one call; also one setter each. `ignoreUrls`: prefixes, or patterns with `*`. The SDK's own upload routes are always ignored. |
+| `captureScreens` | true | Same as `captureReplay`. Off: touches and app events only. |
 | `captureTouches` | true | Window.Callback wrapper for touches, clicks and rage clicks. |
 | `captureCrashes` | true | Uncaught exceptions → `js_error` on next launch. |
-| `captureNetworkQuery` | false | Keep `?query` in recorded URLs (they often carry tokens). |
+| `captureNetworkQuery` | true | Keep `?query` in recorded URLs (sensitive values such as `token=` are redacted); false strips it. |
 | `imageScale` | 1.0 | Screenshot pixels per dp (0.5–2). |
 | `jpegQuality` | 60 | |
 | `maxFps` | 2 | Capped at 2 (protocol limit). |
@@ -106,10 +135,63 @@ All calls are safe on any thread and never throw.
 | `debug` | false | Logcat logging. |
 | `wrapper(platform, sdk)` | `android`, `replayiq-android/<v>` | For SDKs built on this one, e.g. `wrapper("react-native", "replayiq-react-native/1.0.0")`. |
 
+## Data mode: masked or raw
+
+`dataMode` applies to all three streams. Every batch (and the session) says which mode it was
+recorded in (`data_mode`).
+
+**Always redacted on the device, in both modes** (cannot be turned off):
+
+- password fields: no value and no length;
+- the headers `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`,
+  `x-auth-token`, `x-csrf-token`, `x-xsrf-token` and `network.redactHeaders` → `[redacted]`;
+- card numbers (13–19 digits passing the Luhn check, with spaces or dashes), in network URLs,
+  headers and bodies, console messages and args, and Native DOM text and values;
+- values of JSON / form / query keys named like `password`, `passwd`, `pwd`, `secret`, `token`,
+  `access_token`, `refresh_token`, `id_token`, `api_key`, `private_key`, `otp`, `pin`, `cvv`, `cvc`,
+  `card_number`, `pan`, `security_code`, `ssn` (case, `_` and `-` ignored) and `network.maskBodyKeys`.
+  Truncated JSON bodies and `key=value` text in log lines are redacted too.
+
+| | `MASKED` (default) | `RAW` |
+|---|---|---|
+| Native DOM | input values never sent; masked views are `mask` blocks | inputs carry their value (`in.v`, never for passwords); masked views and text are sent with their content and `"masked": true` |
+| Screenshots | masked areas painted over on the device | unmasked frame plus `mask_rects` (dp) of what masked mode would paint |
+| Console / network | always-redacted rules; the server also scrubs PII (emails, phones…) | always-redacted rules only |
+| Batches | `data_mode: "masked"`, `device_masked: true` | `data_mode: "raw"` |
+| Stored | one copy | a raw and a masked copy (the dashboard shows masked, with a Masked / Unmasked switch) |
+
+Use `RAW` only where your policy allows it. Islands (maps, video, custom drawing) and `FLAG_SECURE`
+windows are masked in both modes.
+
+## Console logs
+
+With `capture.console` (default on) the SDK reads the app's own Logcat in a background thread
+(`logcat --pid=<own pid>`; no permission needed for your own process): every tag and level, with the
+tag as `logger`. `System.out` / `System.err` arrive the same way (tags `System.out` / `System.err`).
+Lines of one `Log.e(tag, msg, throwable)` call become one event with the stack separated. The SDK's
+own lines are skipped, and with React Native the `ReactNativeJS` tag (the JS console is forwarded
+through `ReplayIQ.log`). More than 50 lines/s (200 burst) are dropped, with a note.
+
+## Network logs
+
+`ReplayIQ.okHttp(builder)` (or `ReplayIQOkHttpInterceptor()`) records every request: method, full
+URL, status, duration, `protocol` (`http/1.1`, `h2`, `h3`), `cached`, `initiator: "okhttp"`, request
+and response headers (lower-case names), text bodies (JSON, text, form, XML, GraphQL; read with
+`peekBody`, so the app's body is never consumed; cut at `maxBodyBytes` with `truncated: true`),
+sizes, and with `okHttp(builder)` the `timing` (dns, connect, tls, ttfb, download, from an OkHttp
+`EventListener`; the event is sent when the call ends). Binary, multipart, compressed and
+event-stream bodies are skipped (size kept); request bodies over 1 MB are never copied. A client
+that already has its own `EventListener` keeps it, and its requests are recorded without timing.
+
+React Native: the SDK installs an `OkHttpClientProvider` factory (`ReplayIQ.okHttp` on RN's default
+builder) unless the app set its own factory. Other clients: `ReplayIQ.recordNetwork(...)`.
+`HttpURLConnection` is not captured automatically.
+
 ## Masking
 
-Masking happens **on the device, before the JPEG is encoded**; batches are sent with
-`device_masked: true` and the server never sees the masked pixels.
+In the default `MASKED` data mode, masking happens **on the device, before the JPEG is encoded**;
+batches are sent with `device_masked: true` and the server never sees the masked pixels. (In `RAW`
+mode the same rules decide what is marked `masked` / listed in `mask_rects`.)
 
 Masked by default:
 
@@ -198,8 +280,8 @@ queued in the same disk queue before the batch that references them, and remembe
 | `click`, `rage_click` | A tap (no movement beyond touch slop); 3+ taps within 700 ms and 48 dp. Views: nearest clickable view; Compose: the clickable semantics node. |
 | `input` | A focused EditText was edited (one event per burst of typing). |
 | `navigate` | Activity resumed (`app://<package>/<Activity>`), AndroidX fragment resumed (`…/<Activity>/<Fragment>`), `ReplayIQ.screen(name)`. |
-| `network` | `ReplayIQOkHttpInterceptor` or `recordNetwork`. Method, URL without query, status, duration, error. No headers or bodies. |
-| `console` | `ReplayIQ.log` / `logError`. |
+| `network` | `ReplayIQ.okHttp` / `ReplayIQOkHttpInterceptor` / React Native / `recordNetwork`: full URL, status, duration, protocol, cache, headers, text bodies, sizes, timing; redacted (see *Network logs*). |
+| `console` | The app's own Logcat and `System.out` / `err` (automatic, with the tag as `logger`), `ReplayIQ.log` / `logError` (with `args`, `source`). |
 | `js_error` | Uncaught exceptions: written to disk synchronously, sent on the next launch, then the previous handler (system dialog, Crashlytics…) runs. |
 | `ui_snapshot`, `ui_mutation` | Native DOM (above). |
 | `gesture` | `tap`, `double_tap`, `long_press`, `swipe`, `pan`, `pinch` (with `dx`/`dy`/`scale`, dp). Taps also send `click`. |
@@ -214,7 +296,7 @@ queued in the same disk queue before the batch that references them, and remembe
 | `keyboard` | Soft keyboard shown / hidden, with its height (WindowInsets on API 30+). |
 | `orientation` | Rotation. |
 | `connectivity` | Network type and quality, if the app has `ACCESS_NETWORK_STATE` (the SDK doesn't add it). Sent as `network`: the spec's `type` field collides with the event's own `type: 5`. |
-| `deeplink` | Activity opened with `ACTION_VIEW` + data (query stripped unless `captureNetworkQuery`). |
+| `deeplink` | Activity opened with `ACTION_VIEW` + data (query kept with sensitive values redacted; stripped with `captureNetworkQuery(false)`). |
 | `push_open` | Opened from a Firebase notification (`google.message_id` extra) or an intent with the `replayiq_push_campaign` extra; or `ReplayIQ.pushOpened(campaign)`. |
 | `permission` | A dangerous permission's state changed (checked on resume; `limited` for Android 14 partial photo access), or `ReplayIQ.permissionResult(name, result)`. |
 | `thermal` / `power` | Thermal status changes (API 29+), battery saver on / off. |

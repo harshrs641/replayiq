@@ -17,6 +17,8 @@ final class DomRecorder {
     static let activeInterval: CFTimeInterval = 1.0 / 30
     static let idleInterval: CFTimeInterval = 1.0
     static let snapshotInterval: Int64 = 30_000
+    /// Card-number masking for text and input values (always on).
+    static let cards = Redactor()
 
     private let options: ReplayIQOptions
     private weak var screens: ScreenRecorder?
@@ -247,9 +249,20 @@ final class DomRecorder {
         ]
         if let s = n.style.json() { j["s"] = s }
         if let role = n.role { j["role"] = role }
-        if let label = n.label { j["label"] = label }
-        if let t = n.text { j["tx"] = t.json() }
-        if let i = n.input { j["in"] = i.json() }
+        // Card numbers are masked in every data mode (v1.2 §4).
+        let r = DomRecorder.cards
+        if let label = n.label { j["label"] = r.cards(label) }
+        if let t = n.text {
+            var tx = t.json()
+            tx["v"] = r.cards(t.value)
+            j["tx"] = tx
+        }
+        if let i = n.input {
+            var inj = i.json()
+            if let v = i.value { inj["v"] = r.cards(v) }
+            j["in"] = inj
+        }
+        if n.masked { j["masked"] = true }
         if let so = n.scrollOffset { j["so"] = [DomColor.round(so.x), DomColor.round(so.y)] }
         if let hint = n.hint { j["hint"] = hint }
         if let p = n.pixels, let h = assets.hash(p, points: n.frame.size) {

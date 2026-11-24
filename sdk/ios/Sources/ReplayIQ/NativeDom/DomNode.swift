@@ -31,6 +31,8 @@ struct DomNode {
     var input: DomInput?
     var scrollOffset: CGPoint?
     var hint: String?
+    /// Raw data mode: content the masked mode would hide (v1.2 §4).
+    var masked = false
     var children: [DomNode] = []
 }
 
@@ -120,6 +122,8 @@ struct DomInput: Equatable {
     var placeholder: String?
     var length: Int?
     var focus: Bool
+    /// Raw data mode only, never for secure fields.
+    var value: String? = nil
     /// How the field draws its text (its value is left empty).
     var style: DomText? = nil
     /// Placeholder colour.
@@ -131,7 +135,7 @@ struct DomInput: Equatable {
 
     static func == (a: DomInput, b: DomInput) -> Bool {
         a.type == b.type && a.placeholder == b.placeholder && a.length == b.length && a.focus == b.focus
-            && a.style == b.style && a.placeholderColor == b.placeholderColor
+            && a.value == b.value && a.style == b.style && a.placeholderColor == b.placeholderColor
             && a.filled == b.filled && a.pad?.0 == b.pad?.0 && a.pad?.1 == b.pad?.1
     }
 
@@ -139,6 +143,7 @@ struct DomInput: Equatable {
         var i: [String: Any] = ["type": type]
         if let placeholder, !placeholder.isEmpty { i["ph"] = placeholder }
         if let length { i["len"] = length }
+        if let value { i["v"] = value }
         if focus { i["focus"] = true }
         if let style {
             var t = style.json()

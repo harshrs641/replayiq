@@ -12,6 +12,7 @@ final class CheckoutFlowUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["RIQ_KEY"] = "verify"
         app.launchEnvironment["RIQ_MODE"] = ProcessInfo.processInfo.environment["RIQ_MODE"] ?? "auto"
+        app.launchEnvironment["RIQ_DATA_MODE"] = ProcessInfo.processInfo.environment["RIQ_DATA_MODE"] ?? "masked"
         app.launch()
 
         // A screen that is mostly a map (auto mode records it as screenshots),

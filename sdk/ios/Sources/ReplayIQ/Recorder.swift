@@ -76,6 +76,7 @@ final class Recorder {
         self.key = key
         self.endpoint = endpoint
         self.options = options
+        redactor = Redactor(redactHeaders: options.network.redactHeaders, maskBodyKeys: options.network.maskBodyKeys)
         self.dir = dir
         store = SessionStore(dir: dir)
         queue = BatchQueue(dir: dir.appendingPathComponent("queue", isDirectory: true), maxBytes: options.maxQueueBytes)
@@ -186,9 +187,41 @@ final class Recorder {
         }
     }
 
-    func log(_ message: String, level: ReplayIQLogLevel) {
-        record(["type": 5, "subtype": "console", "timestamp": RIQ.now(),
-                "level": level.name, "message": message, "stack": ""], bytes: message.utf8.count + 80)
+    /// Always-masked rules (v1.2 §4) for console and network data.
+    let redactor: Redactor
+
+    func log(_ message: String, level: ReplayIQLogLevel, data: [String: Any]? = nil, source: String? = nil) {
+        recordConsole(level: level.name, message: message, args: data.map { [$0] }, source: source, logger: nil, stack: nil)
+    }
+
+    func logError(_ error: Error, data: [String: Any]?) {
+        let ns = error as NSError
+        let message = "\(ns.domain) \(ns.code): \(ns.localizedDescription)"
+        recordConsole(level: "error", message: message, args: data.map { [$0] }, source: nil, logger: nil,
+                      stack: Thread.callStackSymbols.dropFirst(2).joined(separator: "\n"))
+    }
+
+    /// A `console` event (v1.2 §2), with the always-masked rules applied.
+    func recordConsole(level: String, message: String, args: [Any]?, source: String?, logger: String?,
+                       stack: String?, timestamp: Int64 = RIQ.now()) {
+        guard isRecording else { return }
+        let r = redactor
+        var e: [String: Any] = ["type": 5, "subtype": "console", "timestamp": timestamp, "level": level,
+                                "message": r.cards(String(message.prefix(4000)))]
+        if let args, !args.isEmpty, let a = Recorder.consoleArgs(args, redactor: r) { e["args"] = a }
+        if let source, !source.isEmpty { e["source"] = source }
+        if let logger, !logger.isEmpty { e["logger"] = logger }
+        if let stack, !stack.isEmpty { e["stack"] = String(stack.prefix(8000)) }
+        record(e, bytes: message.utf8.count + (stack?.utf8.count ?? 0) + 120)
+    }
+
+    /// Console arguments as JSON values: sensitive keys masked, ≤ 8 KB in all.
+    static func consoleArgs(_ args: [Any], redactor: Redactor) -> [Any]? {
+        let safe = args.map { a -> Any in
+            JSONSerialization.isValidJSONObject(["v": a]) ? redactor.json(a) : redactor.cards("\(a)")
+        }
+        guard let d = try? JSONSerialization.data(withJSONObject: safe), let s = String(data: d, encoding: .utf8) else { return nil }
+        return s.utf8.count > 8192 ? [String(s.prefix(8192)) + "…"] : safe
     }
 
     func recordError(_ message: String, stack: String?, filename: String?, line: Int, column: Int) {
@@ -318,10 +351,12 @@ final class Recorder {
             "batch_id": session.nextBatchID(),
             "platform": options.platform,
             "sdk": options.sdkName,
-            "device_masked": true,
+            "data_mode": options.dataMode.name,
             "flushed_at": RIQ.iso(RIQ.now()),
             "events": events,
         ]
+        // v1: device_masked means the batch was masked on the device.
+        if options.dataMode == .masked { body["device_masked"] = true }
         if !custom.isEmpty { body["custom_events"] = custom }
         guard let data = try? JSONSerialization.data(withJSONObject: body) else {
             RIQ.log("could not encode a batch")
@@ -351,6 +386,7 @@ final class Recorder {
         meta["text_scale"] = UIScreenInfo.current.textScale
         meta["screen_density"] = UIScreenInfo.current.density
         meta["recording_mode"] = ["auto", "native_dom", "screenshot"][options.recordingMode.rawValue]
+        meta["data_mode"] = options.dataMode.name
         for (k, v) in traits { meta["user_\(k)"] = v }
         var body: [String: Any] = [
             "session_id": s.id,
@@ -361,6 +397,7 @@ final class Recorder {
             "screen_height": screen.height,
             "sdk_version": options.sdkName,
             "started_at": RIQ.iso(s.startedAt),
+            "data_mode": options.dataMode.name,
             "metadata": meta,
         ]
         if let userId { body["user_id"] = userId }
@@ -388,7 +425,8 @@ final class Recorder {
             "batch_id": "\(c.sessionID)-crash-\(c.timestamp)",
             "platform": options.platform,
             "sdk": options.sdkName,
-            "device_masked": true,
+            "data_mode": options.dataMode.name,
+            "device_masked": options.dataMode == .masked,
             "flushed_at": RIQ.iso(RIQ.now()),
             "events": [c.event],
         ]
@@ -442,9 +480,9 @@ final class Recorder {
         if options.captureTouches { TouchRecorder.install(options: options) }
         if options.trackViewControllers { NavigationTracker.install() }
         if options.captureNetwork {
-            let hosts = Set(options.networkIgnoredHosts.map { $0.lowercased() })
-            NetworkRecorder.install(ignoredHosts: hosts, endpoint: endpoint, includeQuery: options.networkIncludeQuery)
+            NetworkRecorder.install(options: options, endpoint: endpoint, redactor: redactor)
         }
+        if options.capture.console { ConsoleRecorder.install(options: options) }
         InputTracker.install()
     }
 

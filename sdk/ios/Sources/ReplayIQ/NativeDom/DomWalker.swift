@@ -108,7 +108,7 @@ final class DomWalker {
         if !maskRects.isEmpty {
             var strip = Set<Int>()
             for (id, r) in contentRects where maskRects.contains(where: { $0.intersects(r) }) { strip.insert(id) }
-            if !strip.isEmpty { root = DomWalker.strip(root, strip) }
+            if !strip.isEmpty { root = raw ? DomWalker.mark(root, strip) : DomWalker.strip(root, strip) }
         }
         islands = islands.filter { seenIslands.contains($0.key) }
         if renders > 0 {
@@ -121,6 +121,30 @@ final class DomWalker {
                       bg: bg >> 24 == 0 ? 0xFFFF_FFFF : bg,
                       islandRatio: min(1, islandArea / area), moving: moving, deferred: deferred, nodeCount: count,
                       duration: CACurrentMediaTime() - start)
+    }
+
+    /// Raw mode: flags content under a mask instead of dropping it.
+    private static func mark(_ node: DomNode, _ ids: Set<Int>) -> DomNode {
+        var n = node
+        if ids.contains(n.id) { n.masked = true }
+        n.children = n.children.map { mark($0, ids) }
+        return n
+    }
+
+    private var raw: Bool { options.dataMode == .raw }
+
+    /// `maskAllText`: masked mode replaces the text with a mask (true is
+    /// returned: done); raw mode keeps it and flags the node.
+    private func maskText(_ node: inout DomNode, _ winRect: CGRect) -> Bool {
+        guard options.maskAllText else { return false }
+        maskRects.append(winRect)
+        if raw {
+            node.masked = true
+            return false
+        }
+        node.kind = .mask
+        node.text = nil
+        return true
     }
 
     private static func strip(_ node: DomNode, _ ids: Set<Int>) -> DomNode {
@@ -164,13 +188,19 @@ final class DomWalker {
         // Views with their own meaning.
         if let view {
             if view.replayIQMasked {
-                node.kind = .mask
-                node.style = DomStyle(radii: node.style.radii, opacity: node.style.opacity, transform: transform)
                 maskRects.append(winRect)
-                out.append(node)
-                return
+                if raw {
+                    // Raw mode: the view is sent with its content, flagged for
+                    // the server's masked copy.
+                    node.masked = true
+                } else {
+                    node.kind = .mask
+                    node.style = DomStyle(radii: node.style.radii, opacity: node.style.opacity, transform: transform)
+                    out.append(node)
+                    return
+                }
             }
-            if let input = DomWalker.input(view) {
+            if let input = DomWalker.input(view, raw: raw) {
                 node.kind = .input
                 // UIKit draws the rounded border in subviews, which are never
                 // walked (they hold the value): describe it here.
@@ -190,7 +220,7 @@ final class DomWalker {
                 return
             }
             if let label = view as? UILabel {
-                if options.maskAllText { node.kind = .mask; maskRects.append(winRect) } else {
+                if !maskText(&node, winRect) {
                     node.kind = .text
                     node.text = DomWalker.text(label)
                     contentRects.append((node.id, winRect))
@@ -199,7 +229,7 @@ final class DomWalker {
                 return
             }
             if let tv = view as? UITextView {
-                if options.maskAllText { node.kind = .mask; maskRects.append(winRect) } else {
+                if !maskText(&node, winRect) {
                     node.kind = .text
                     node.text = DomWalker.text(tv)
                     contentRects.append((node.id, winRect))
@@ -239,7 +269,7 @@ final class DomWalker {
             if ClassFlags.of(type(of: view)).paragraph, let text = DomWalker.paragraphText(view) {
                 // React Native (Fabric) text: the component knows its string
                 // and style; its bitmap child is skipped.
-                if options.maskAllText { node.kind = .mask; maskRects.append(winRect) } else {
+                if !maskText(&node, winRect) {
                     node.kind = .text
                     node.text = text
                     contentRects.append((node.id, winRect))
@@ -262,10 +292,11 @@ final class DomWalker {
 
         // Layers that draw content.
         if let t = layer as? CATextLayer {
-            node.kind = .text
-            node.text = DomWalker.text(t)
-            if options.maskAllText { node.kind = .mask; node.text = nil; maskRects.append(winRect) }
-            contentRects.append((node.id, winRect))
+            if !maskText(&node, winRect) {
+                node.kind = .text
+                node.text = DomWalker.text(t)
+                contentRects.append((node.id, winRect))
+            }
         } else if let gl = layer as? CAGradientLayer {
             node.style.gradient = DomWalker.gradient(gl)
         } else if layer.isBackdrop {
@@ -293,9 +324,7 @@ final class DomWalker {
                 node.fit = DomWalker.fit(layer.contentsGravity)
             } else {
                 let textLike = DomWalker.isDrawingLayer(layer)
-                if textLike && options.maskAllText {
-                    node.kind = .mask
-                    maskRects.append(winRect)
+                if textLike && maskText(&node, winRect) {
                     out.append(node)
                     return
                 }
@@ -322,7 +351,7 @@ final class DomWalker {
         }
 
         // A plain layer that draws nothing: hoist its children.
-        if node.kind == .view, node.style.isEmpty, node.style.opacity >= 0.999, transform == .identity,
+        if node.kind == .view, !node.masked, node.style.isEmpty, node.style.opacity >= 0.999, transform == .identity,
            !g.masksToBounds, g.bounds.origin == .zero, node.role == nil, node.label == nil {
             count -= 1
             let hoistBase = CGPoint(x: frame.minX, y: frame.minY)
@@ -513,7 +542,8 @@ final class DomWalker {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        let masks = Masking.rects(in: window, maskTextInputs: true, maskAllText: options.maskAllText)
+        let split = Masking.splitRects(in: window, maskTextInputs: true, maskAllText: options.maskAllText)
+        let masks = (raw ? split.always : split.always + split.masked)
             .filter { $0.intersects(winRect) }
             .map { window.convert($0, to: view) }
         let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { ctx in
@@ -621,13 +651,16 @@ final class DomWalker {
                            stops: zip(colors, locs).map { ($0, $1) })
     }
 
-    static func input(_ view: UIView) -> DomInput? {
+    /// An input's description. The value is sent only in raw mode, and never
+    /// for secure text entry (no value, no length: v1.2 §4).
+    static func input(_ view: UIView, raw: Bool = false) -> DomInput? {
         if let tf = view as? UITextField {
             let empty = tf.text?.isEmpty ?? true
             var i = DomInput(type: tf.isSecureTextEntry ? "password" : keyboardType(tf.keyboardType),
                              placeholder: tf.placeholder ?? tf.attributedPlaceholder?.string,
                              length: tf.isSecureTextEntry ? nil : (tf.text?.count).flatMap { $0 > 0 ? $0 : nil },
                              focus: tf.isFirstResponder)
+            if raw, !tf.isSecureTextEntry, let t = tf.text, !t.isEmpty { i.value = t }
             i.filled = tf.isSecureTextEntry && !empty
             i.style = text(value: "", font: tf.font ?? .systemFont(ofSize: 17),
                            color: (tf.textColor ?? .label).resolvedColor(with: tf.traitCollection).cgColor,
@@ -644,6 +677,7 @@ final class DomWalker {
             var i = DomInput(type: tv.isSecureTextEntry ? "password" : "textarea", placeholder: nil,
                              length: tv.isSecureTextEntry ? nil : (tv.text.isEmpty ? nil : tv.text.count),
                              focus: tv.isFirstResponder)
+            if raw, !tv.isSecureTextEntry, !tv.text.isEmpty { i.value = tv.text }
             i.filled = tv.isSecureTextEntry && !tv.text.isEmpty
             var s = text(tv)
             s.value = ""

@@ -349,9 +349,7 @@ final class Signals {
     }
 
     func deeplink(_ url: URL) {
-        var c = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        if !NetworkRecorder.includeQuery.get { c?.query = nil }
-        emit("deeplink", ["url": c?.string ?? url.absoluteString])
+        emit("deeplink", ["url": NetworkRecorder.displayURL(url)])
     }
 
     func pushOpen(campaign: String?) {

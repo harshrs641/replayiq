@@ -56,9 +56,22 @@ enum Masking {
         return false
     }
 
+    /// Secure text entry: masked in every data mode (v1.2 §4).
+    static func isSecure(_ view: UIView) -> Bool {
+        (view as? UITextField)?.isSecureTextEntry == true || (view as? UITextView)?.isSecureTextEntry == true
+    }
+
     /// Masked rectangles in window coordinates, as currently on screen
     /// (presentation layers, so masks follow running animations).
     static func rects(in window: UIWindow, maskTextInputs: Bool, maskAllText: Bool) -> [CGRect] {
+        let r = splitRects(in: window, maskTextInputs: maskTextInputs, maskAllText: maskAllText)
+        return r.always + r.masked
+    }
+
+    /// The same, split into areas masked in every mode (secure fields) and
+    /// areas only masked mode paints over (raw mode sends them as `mask_rects`).
+    static func splitRects(in window: UIWindow, maskTextInputs: Bool, maskAllText: Bool) -> (always: [CGRect], masked: [CGRect]) {
+        var always: [CGRect] = []
         var out: [CGRect] = []
         let windowLayer = window.layer.presentation() ?? window.layer
         let bounds = window.bounds
@@ -69,13 +82,15 @@ enum Masking {
                 var r = layer.convert(layer.bounds, to: windowLayer)
                 if r.isNull || r.isInfinite { r = view.convert(view.bounds, to: window) }
                 r = r.insetBy(dx: -2, dy: -2).intersection(bounds)
-                if !r.isNull, r.width > 0, r.height > 0 { out.append(r) }
+                if !r.isNull, r.width > 0, r.height > 0 {
+                    if isSecure(view) { always.append(r) } else { out.append(r) }
+                }
                 return
             }
             for sub in view.subviews { visit(sub) }
         }
         visit(window)
-        return out
+        return (always, out)
     }
 
     /// Whether `view` or an ancestor is masked (labels from it are not sent).

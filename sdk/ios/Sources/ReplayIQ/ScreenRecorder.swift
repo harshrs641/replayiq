@@ -84,7 +84,12 @@ final class ScreenRecorder {
         guard bounds.width >= 1, bounds.height >= 1 else { return }
 
         let captureStart = CACurrentMediaTime()
-        let masks = Masking.rects(in: window, maskTextInputs: options.maskAllTextInputs, maskAllText: options.maskAllText)
+        let split = Masking.splitRects(in: window, maskTextInputs: options.maskAllTextInputs, maskAllText: options.maskAllText)
+        // Raw mode paints only what is masked in every mode (secure fields)
+        // and sends the rest as `mask_rects` for the server's masked copy.
+        let raw = options.dataMode == .raw
+        let masks = raw ? split.always : split.always + split.masked
+        let maskRects = raw ? split.masked : []
         let format = UIGraphicsImageRendererFormat()
         format.scale = min(2, max(0.5, min(options.imageScale, window.screen.scale)))
         format.opaque = true
@@ -101,12 +106,12 @@ final class ScreenRecorder {
         let quality = options.jpegQuality
         busy = true
         encodeQueue.async { [weak self] in
-            self?.process(cg, size: size, at: ts, quality: quality)
+            self?.process(cg, size: size, at: ts, quality: quality, maskRects: maskRects)
             DispatchQueue.main.async { self?.busy = false }
         }
     }
 
-    private func process(_ image: CGImage, size: CGSize, at ts: Int64, quality: CGFloat) {
+    private func process(_ image: CGImage, size: CGSize, at ts: Int64, quality: CGFloat, maskRects: [CGRect] = []) {
         let hash = ScreenRecorder.fingerprint(image)
         let d = policy.decide(hash: hash, size: size, at: ts)
         guard d != .skip else { return }
@@ -121,11 +126,18 @@ final class ScreenRecorder {
         let b64 = "data:image/jpeg;base64," + data.base64EncodedString()
         Diagnostics.shared.add("screen_frames")
         Diagnostics.shared.add("screen_bytes", b64.utf8.count)
-        Recorder.shared?.record([
+        var e: [String: Any] = [
             "type": 5, "subtype": "screen", "timestamp": ts,
             "width": Int(size.width.rounded()), "height": Int(size.height.rounded()),
             "image": b64, "keyframe": d == .keyframe,
-        ], bytes: b64.utf8.count + 120)
+        ]
+        if !maskRects.isEmpty { e["mask_rects"] = ScreenRecorder.rectsJSON(maskRects) }
+        Recorder.shared?.record(e, bytes: b64.utf8.count + 120)
+    }
+
+    /// `[[x, y, w, h], …]` in logical points.
+    static func rectsJSON(_ rects: [CGRect]) -> [[Double]] {
+        rects.map { r in [r.minX, r.minY, r.width, r.height].map { Double(($0 * 10).rounded() / 10) } }
     }
 
     /// A hash of every pixel: any visible change makes a new frame.

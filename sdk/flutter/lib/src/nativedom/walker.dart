@@ -7,6 +7,7 @@ import 'package:flutter/material.dart'
 import 'package:flutter/rendering.dart';
 import 'package:vector_math/vector_math_64.dart' show Matrix4, Vector3;
 
+import '../privacy/redact.dart';
 import '../widgets/mask.dart';
 import 'node.dart';
 
@@ -58,9 +59,16 @@ class UiWalker {
     required this.assets,
     this.maskAllText = false,
     this.maskAllImages = false,
-  });
+    this.raw = false,
+    Redactor? redactor,
+  }) : redactor = redactor ?? Redactor();
 
   final AssetHashes assets;
+
+  /// Raw data mode (Recording API v1.2 §4): input values in `in.v` (never
+  /// passwords) and content masked mode would hide, flagged `masked`.
+  final bool raw;
+  final Redactor redactor;
   final bool maskAllText;
   final bool maskAllImages;
 
@@ -133,6 +141,11 @@ class UiWalker {
     }
 
     if (ro is RenderReplayIQMaskMarker) {
+      if (ro.mask && raw) {
+        final node = _emit(ro, parent, m, 'view')..masked = true;
+        _children(ro, node, Matrix4.identity(), unmasked: unmasked);
+        return;
+      }
       if (ro.mask) {
         _emit(ro, parent, m, 'mask');
         return;
@@ -141,39 +154,46 @@ class UiWalker {
       return;
     }
     if (ro is RenderEditable) {
+      final length = ro.plainText.length;
+      final style = ro.text?.style;
       _emit(ro, parent, m, 'input')
         ..role = 'input'
         ..input = {
           'type': ro.obscureText ? 'password' : 'text',
           'focus': ro.hasFocus,
-          // One dot per character in the replay; passwords never send
+          // Masked mode draws one dot per character; passwords never send
           // their length, only that they have content.
-          if (!ro.obscureText && ro.plainText.isNotEmpty)
-            'len': ro.plainText.length,
-          if (ro.obscureText && ro.plainText.isNotEmpty) 'filled': true,
+          if (!ro.obscureText && length > 0) 'len': length,
+          if (ro.obscureText && length > 0) 'filled': true,
+          // Raw mode only, never for passwords; card numbers still masked.
+          if (raw && !ro.obscureText)
+            'v': redactor.cards(ro.text?.toPlainText() ?? ''),
           // The editable's box is exactly its text: no inset.
           'tx': {
-            ..._style(ro.text?.style, ro.textScaler),
+            ..._style(style, ro.textScaler),
             'al': _align(ro.textAlign, ro.textDirection),
           },
           'pad': const [0.0, 0.0],
         };
-      return; // the value is never read
+      return; // the value itself is never read in masked mode
     }
     if (ro is RenderParagraph) {
-      if (maskAllText && !unmasked) {
+      if (maskAllText && !unmasked && !raw) {
         _emit(ro, parent, m, 'mask');
       } else {
-        _emit(ro, parent, m, 'text').tx = _text(ro);
+        _emit(ro, parent, m, 'text')
+          ..tx = _text(ro)
+          ..masked = maskAllText && !unmasked;
       }
       return;
     }
     if (ro is RenderImage) {
       final image = ro.image;
-      if (maskAllImages && !unmasked) {
+      if (maskAllImages && !unmasked && !raw) {
         _emit(ro, parent, m, 'mask');
       } else {
-        final node = _emit(ro, parent, m, 'image');
+        final node = _emit(ro, parent, m, 'image')
+          ..masked = maskAllImages && !unmasked;
         final hash = image == null ? null : assets.imageHash(image, ro.size);
         node.img = {'a': ?hash, 'fit': _fit(ro.fit)};
       }

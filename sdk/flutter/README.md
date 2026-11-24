@@ -113,6 +113,37 @@ ReplayIQ.isRecording;
 Every call is safe before `init` finishes and never throws; SDK failures
 are swallowed (and printed only with `debug: true` in debug builds).
 
+## Data mode, console and network (Recording API v1.2)
+
+```dart
+await ReplayIQ.init(
+  key: '...', endpoint: '...',
+  dataMode: DataMode.masked,            // default; DataMode.raw sends unmasked data
+  capture: const CaptureOptions(replay: true, console: true, network: true, networkBodies: true),
+  network: NetworkOptions(maxBodyBytes: 65536, ignoreUrls: ['https://cdn.'],
+      redactHeaders: ['x-session'], maskBodyKeys: ['dob']),
+);
+ReplayIQ.log('Checkout loaded', level: 'info', data: {'cart': 3}, logger: 'checkout');
+ReplayIQ.logError(error, stack: st, data: {'coupon': 'SAVE10'});
+ReplayIQ.recordNetwork(method: 'GET', url: url, status: 200, responseBody: body);
+```
+
+- **Always masked, both modes:** password fields; `authorization`, `cookie`,
+  `set-cookie`, `x-api-key` header values; card numbers (Luhn); values of
+  keys like `password`, `token`, `cvv`, `card_number` in JSON, forms and
+  query strings.
+- **masked:** inputs empty, masked views as blocks, screenshots painted over.
+- **raw:** inputs carry `in.v`; masked views and text are sent with
+  `"masked": true`; screenshots are unmasked, with `mask_rects`. The server
+  keeps a masked copy too.
+- **Network:** every dart:io request, with headers, text bodies (truncated)
+  and sizes. Dio goes through dart:io and is captured too; with capture off,
+  call `ReplayIQ.recordNetwork` from a Dio interceptor's `onResponse` /
+  `onError`.
+- **Console:** `print` (inside `ReplayIQ.runZoned`), `debugPrint`, and
+  explicit `log`/`logError`. `dart:developer`'s `log()` can't be
+  intercepted by a library; use `ReplayIQ.log`.
+
 ## Recording modes (prototype)
 
 - `RecordingMode.nativeDom` records the UI as a tree of nodes plus small

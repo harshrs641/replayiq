@@ -3,7 +3,11 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../privacy/redact.dart';
 import 'navigation.dart' show AppEventSink;
+
+/// Spec §2: `level` values.
+const consoleLevels = {'debug', 'info', 'log', 'warn', 'error'};
 
 class ErrorConsoleRecorder {
   ErrorConsoleRecorder(this._sink);
@@ -14,21 +18,82 @@ class ErrorConsoleRecorder {
   bool _inErrorReport = false;
   final List<String> _fromDebugPrint = [];
 
-  /// A log line for the Console tab. Levels: log, warn, error.
-  void log(String message, {String level = 'log', StackTrace? stack}) {
+  /// Applied to every message and argument (always-masked rules).
+  Redactor redactor = Redactor();
+
+  /// Automatic capture (`print`, `debugPrint`) on; explicit calls are
+  /// always recorded.
+  bool captureAuto = true;
+
+  /// A `console` event (Recording API v1.2 §2). [data] becomes `args`.
+  void log(
+    String message, {
+    String level = 'log',
+    Object? data,
+    StackTrace? stack,
+    String? logger,
+    String? source,
+    bool auto = false,
+  }) {
+    if (auto && !captureAuto) return;
+    final lvl = level == 'trace'
+        ? 'debug'
+        : (consoleLevels.contains(level) ? level : 'log');
+    var text = redactor.cards(message);
+    if (text.length > 4000) text = '${text.substring(0, 4000)}…';
     _sink('console', {
-      'level': level,
-      'message': message,
-      if (stack != null) 'stack': stack.toString(),
+      'level': lvl,
+      'message': text,
+      if (data != null) 'args': redactor.json(serializeArgs([data])),
+      'source': ?source,
+      'logger': ?logger,
+      if (stack != null) 'stack': redactor.cards(_cap(stack.toString())),
     });
   }
+
+  /// `ReplayIQ.log`: an explicit line, with the caller as `source`.
+  void explicit(
+    String message, {
+    String level = 'log',
+    Object? data,
+    String? logger,
+  }) {
+    final frame = firstAppFrame(StackTrace.current);
+    log(
+      message,
+      level: level,
+      data: data,
+      logger: logger,
+      source: frame == null
+          ? null
+          : '${frame.file}${frame.line == null ? '' : ':${frame.line}'}',
+    );
+  }
+
+  /// `ReplayIQ.logError`: level `error` with the error's stack.
+  void logError(Object error, {StackTrace? stack, Object? data}) {
+    final st =
+        stack ?? (error is Error ? error.stackTrace : null) ?? StackTrace.current;
+    final frame = firstAppFrame(st);
+    log(
+      '$error',
+      level: 'error',
+      data: data,
+      stack: st,
+      source: frame == null
+          ? null
+          : '${frame.file}${frame.line == null ? '' : ':${frame.line}'}',
+    );
+  }
+
+  static String _cap(String s) => s.length > 8000 ? s.substring(0, 8000) : s;
 
   /// An error for the Console tab and the AI analysis.
   void recordError(Object error, StackTrace? stack, {String? context}) {
     final frame = firstAppFrame(stack);
     _sink('js_error', {
-      'message': context == null ? '$error' : '$context: $error',
-      if (stack != null) 'stack': stack.toString(),
+      'message': redactor.cards(context == null ? '$error' : '$context: $error'),
+      if (stack != null) 'stack': _cap(stack.toString()),
       if (frame != null) 'filename': frame.file,
       if (frame?.line != null) 'lineno': frame!.line,
       if (frame?.column != null) 'colno': frame!.column,
@@ -67,7 +132,7 @@ class ErrorConsoleRecorder {
       if (message != null) {
         _guard(() {
           for (final line in message.split('\n')) {
-            _line(line);
+            _line(line, 'debug');
             // debugPrint ends in print; don't record that line twice.
             _fromDebugPrint.add(line);
             if (_fromDebugPrint.length > 500) _fromDebugPrint.removeAt(0);
@@ -85,7 +150,7 @@ class ErrorConsoleRecorder {
           specification: ZoneSpecification(
             print: (self, parent, zone, line) {
               _guard(() {
-                if (!_fromDebugPrint.remove(line)) _line(line);
+                if (!_fromDebugPrint.remove(line)) _line(line, 'log');
               });
               parent.print(zone, line);
             },
@@ -94,8 +159,8 @@ class ErrorConsoleRecorder {
         .run(body);
   }
 
-  void _line(String line) {
-    if (keepLine(line)) log(line);
+  void _line(String line, String level) {
+    if (keepLine(line)) log(line, level: level, auto: true);
   }
 
   /// Skips the multi-line report Flutter prints for each error
@@ -140,7 +205,9 @@ StackFrameRef? firstAppFrame(StackTrace? stack) {
     final m = _frameRe.firstMatch(line);
     if (m == null) continue;
     final file = m.group(1)!;
-    if (file.startsWith('dart:') || file.startsWith('package:flutter/')) {
+    if (file.startsWith('dart:') ||
+        file.startsWith('package:flutter/') ||
+        file.startsWith('package:replayiq_flutter/')) {
       continue;
     }
     return StackFrameRef(

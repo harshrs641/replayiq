@@ -18,6 +18,10 @@ class UiNode {
   Map<String, Object?>? img;
   Map<String, Object?>? input;
   List<double>? so;
+
+  /// Raw mode: content masked mode would hide (the server's masked copy
+  /// turns it into a block).
+  bool masked = false;
   final List<UiNode> c = [];
 
   /// Everything but the children: what an update carries.
@@ -32,6 +36,7 @@ class UiNode {
     'img': ?img,
     'in': ?input,
     'so': ?so,
+    if (masked) 'masked': true,
   };
 
   Map<String, Object?> toJson() => {

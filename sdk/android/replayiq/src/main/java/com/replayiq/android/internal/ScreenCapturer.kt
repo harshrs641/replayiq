@@ -1,5 +1,7 @@
 package com.replayiq.android.internal
 
+import org.json.JSONArray
+
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -39,6 +41,7 @@ internal class ScreenCapturer(
     private val main = Handler(Looper.getMainLooper())
     private val intervalMs = (1000.0 / options.maxFps).roundToInt().toLong()
     private val keyframes = KeyframePolicy()
+    private val raw = options.dataMode == com.replayiq.android.ReplayIQOptions.DataMode.RAW
     private val maskPaint = Paint().apply { color = options.maskColor; style = Paint.Style.FILL }
 
     private var activity: WeakReference<Activity>? = null
@@ -141,7 +144,7 @@ internal class ScreenCapturer(
         val sy = outH.toFloat() / decor.height
         val secure = window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
         val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val frame = Frame(now, wDp, hDp, keyframe, bitmap, masks, sx, sy)
+        val frame = Frame(now, wDp, hDp, keyframe, bitmap, masks, sx, sy, density)
         keyframes.sent(now, wDp, hDp, keyframe)
         inFlightSince = now
 
@@ -175,7 +178,17 @@ internal class ScreenCapturer(
     private fun encode(frame: Frame) {
         try {
             val bmp = frame.bitmap
-            if (frame.masks.isNotEmpty()) {
+            // Raw data mode (v1.2 §4): the unmasked frame plus where masked mode would paint (dp);
+            // the server paints them in its masked copy.
+            var maskRects: JSONArray? = null
+            if (raw && frame.masks.isNotEmpty()) {
+                maskRects = JSONArray()
+                for (m in frame.masks) {
+                    val d = frame.density
+                    maskRects.put(JSONArray().put(DomNode.r1(m.left / d)).put(DomNode.r1(m.top / d))
+                        .put(DomNode.r1(m.width() / d)).put(DomNode.r1(m.height() / d)))
+                }
+            } else if (frame.masks.isNotEmpty()) {
                 val c = Canvas(bmp)
                 val r = RectF()
                 for (m in frame.masks) {
@@ -192,7 +205,7 @@ internal class ScreenCapturer(
             lastCrc = crc
             if (bytes.size > MAX_FRAME_BYTES) { Log.w("frame too large (${bytes.size} B), skipped"); return }
             val dataUrl = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-            emit(Events.screen(frame.ts, frame.wDp, frame.hDp, dataUrl, frame.keyframe))
+            emit(Events.screen(frame.ts, frame.wDp, frame.hDp, dataUrl, frame.keyframe).apply { maskRects?.let { put("mask_rects", it) } })
         } catch (t: Throwable) {
             Log.w("encode failed", t)
             if (frame.keyframe) main.post { keyframes.reset() }
@@ -204,7 +217,7 @@ internal class ScreenCapturer(
 
     private class Frame(
         val ts: Long, val wDp: Int, val hDp: Int, val keyframe: Boolean,
-        val bitmap: Bitmap, val masks: MutableList<Rect>, val sx: Float, val sy: Float,
+        val bitmap: Bitmap, val masks: MutableList<Rect>, val sx: Float, val sy: Float, val density: Float,
     )
 
     private companion object {

@@ -45,6 +45,8 @@ internal class Signals(
     private val screen: () -> String?,
     private val keepQuery: Boolean,
 ) {
+    /** Deep links keep their query (v1.2: full URLs) with sensitive values redacted. */
+    private val REDACT = Redactor()
     private val main = Handler(Looper.getMainLooper())
     private var coldStartPending = true
     private var firstForeground = true
@@ -141,7 +143,7 @@ internal class Signals(
         intent ?: return
         val data = intent.data
         if (intent.action == Intent.ACTION_VIEW && data != null) {
-            emit(Events.signal("deeplink", clock()).put("url", Events.sanitizeUrl(data.toString(), keepQuery)))
+            emit(Events.signal("deeplink", clock()).put("url", REDACT.url(Events.sanitizeUrl(data.toString(), keepQuery))))
         }
         val extras = try { intent.extras } catch (_: Throwable) { null } ?: return
         if (extras.containsKey("google.message_id") || extras.containsKey("gcm.n.e") || extras.containsKey(PUSH_EXTRA)) {
